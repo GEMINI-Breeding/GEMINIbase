@@ -80,17 +80,30 @@ def pair(primary: dict[str, tuple[Optional[float], Optional[int]]],
     round to the second differently), then the closest in time. A companion is used once."""
     comp = sorted(((t, seq, n) for n, (t, seq) in companion.items() if t is not None), key=lambda x: x[0])
     times = np.array([c[0] for c in comp]) if comp else np.zeros(0)
+    by_seq: dict[int, list[tuple[float, str]]] = {}
+    for t, seq, n in comp:
+        if seq is not None:
+            by_seq.setdefault(seq, []).append((t, n))
     taken: set[str] = set()
     out: dict[str, tuple[str, float]] = {}
-    for name, (t, seq) in sorted(primary.items(), key=lambda kv: (kv[1][0] is None, kv[1][0] or 0)):
-        if t is None or not len(times):
+    ordered = sorted(((n, t, q) for n, (t, q) in primary.items() if t is not None), key=lambda x: (x[1], x[0]))
+    # Same shot (sequence number) first, for every frame: a frame whose companion is missing must
+    # not take its neighbour's, which would shift every later pair by one.
+    for name, t, seq in ordered:
+        near = [(abs(ct - t), ct, n) for ct, n in by_seq.get(seq, []) if abs(ct - t) <= max_dt_s and n not in taken]
+        if near:
+            _, ct, n = min(near)
+            taken.add(n)
+            out[name] = (n, round(ct - t, 3))
+    # Then, for what is left over, the closest in time.
+    for name, t, seq in ordered:
+        if name in out or not len(times):
             continue
         lo, hi = np.searchsorted(times, t - max_dt_s), np.searchsorted(times, t + max_dt_s, side="right")
         near = [c for c in comp[lo:hi] if c[2] not in taken]
         if not near:
             continue
-        best = min(near, key=lambda c: (seq is None or c[1] != seq, abs(c[0] - t),
-                                        abs((c[1] or 0) - (seq or 0))))
+        best = min(near, key=lambda c: (abs(c[0] - t), abs((c[1] or 0) - (seq or 0))))
         taken.add(best[2])
         out[name] = (best[2], round(best[0] - t, 3))
     return out
@@ -231,13 +244,24 @@ def refine(rgb_signal: np.ndarray, comp_signal: np.ndarray, flight: dict, search
 def flight_alignment(found: list[Alignment], k_tol: float = 0.04, shift_tol_px: float = 80.0) -> dict:
     """One alignment for the flight: the median of the pairs that agree with it.
     Returns {"k", "x0", "y0", "pairs_used", "pairs_tried", "spread_px", "score"}."""
-    found = [a for a in found if a is not None and math.isfinite(a.score)]
+    # A correlation above 1 is a rounding artefact of a window without contrast.
+    found = [a for a in found if a is not None and math.isfinite(a.score) and a.score <= 1.01]
     if not found:
         raise ValueError("no frame pair could be lined up")
     k = float(np.median([a.k for a in found]))
     x0 = float(np.median([a.x0 for a in found]))
     y0 = float(np.median([a.y0 for a in found]))
-    agree = [a for a in found if abs(a.k / k - 1) <= k_tol and math.hypot(a.x0 - x0, a.y0 - y0) <= shift_tol_px]
+
+    def near(k: float, x0: float, y0: float) -> list[Alignment]:
+        return [a for a in found if abs(a.k / k - 1) <= k_tol and math.hypot(a.x0 - x0, a.y0 - y0) <= shift_tol_px]
+
+    agree = near(k, x0, y0)
+    if len(agree) < max(2, len(found) // 3):
+        # Frames of closed canopy land anywhere and pull the median away: the largest group of
+        # pairs that agree with one another, three or more of them.
+        group = max((near(a.k, a.x0, a.y0) for a in found), key=lambda g: (len(g), sum(a.score for a in g)))
+        if len(group) >= 3:
+            agree = group
     if len(agree) < max(2, len(found) // 3):
         raise ValueError(f"the frame pairs do not agree on how the two cameras line up "
                          f"({len(agree)} of {len(found)} agree)")

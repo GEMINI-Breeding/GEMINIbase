@@ -227,3 +227,22 @@ def test_a_run_of_some_plots_keeps_the_others():
     merged = merge_by_plot(old, new, lambda x: x["plot"])
     assert [(str(x["plot"]), x["v"]) for x in merged] == [("1", "a"), ("3", "c"), ("2", "B"), ("4", "D")]
     assert merge_by_plot([], new, lambda x: x["plot"]) == new
+
+
+def test_a_missing_companion_does_not_shift_the_pairs_after_it():
+    primary = {f"v{i}": (float(i), i) for i in range(1, 8)}
+    companion = {f"t{i}": (float(i), i) for i in range(1, 8) if i != 3}
+    got = C.pair(primary, companion)
+    assert {k: v[0] for k, v in got.items()} == {f"v{i}": f"t{i}" for i in range(1, 8) if i != 3}
+
+
+def test_flight_alignment_finds_the_pairs_that_agree_among_stray_ones():
+    good = [C.Alignment(2.9, 1100.0 + d, 700.0 - d, 0.7) for d in (0, 5, 10)]
+    stray = [C.Alignment(k, x, y, 0.4) for k, x, y in ((1.0, 5, 9), (4.2, 600, 100), (1.6, 1700, 2000), (4.8, 900, 300),
+                                                       (6.0, 200, 50), (2.2, 2400, 1500))]
+    a = C.flight_alignment(good + stray)
+    assert a["pairs_used"] == 3 and abs(a["x0"] - 1105) < 1
+    with pytest.raises(ValueError):
+        C.flight_alignment(good[:2] + stray)
+    with pytest.raises(ValueError):                   # a score above 1 is a rounding artefact, not a match
+        C.flight_alignment([C.Alignment(1.0, 1.0, 1.0, 6246.0)] * 3)
