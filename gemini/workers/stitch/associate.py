@@ -82,6 +82,21 @@ def plot_image_name(props: dict, fallback: str) -> str:
     return f"plot_{safe(plot_label(props, fallback))}_accession_{safe(accession_of(props))}.png"
 
 
+def plot_mosaic(names, pid: str) -> Optional[str]:
+    """The stitched mosaic of plot `pid` among a stitch version's object
+    names: full_res_mosaic_temp_plot_{id}.png, or the older AgRowStitch's
+    AgRowStitch_plot-id-{id}.png (stitches made before the rename keep
+    that name for some plots). None when the plot has neither."""
+    names = set(names)
+    for n in names:
+        if n.endswith(f"/full_res_mosaic_temp_plot_{pid}.png"):
+            return n
+    for n in names:
+        if n.endswith(f"/AgRowStitch_plot-id-{pid}.png"):
+            return n
+    return None
+
+
 def marked_plots(manifest: dict) -> Dict[str, str]:
     """{stitched plot id: drone plot label} for plots marked from drone
     plot boundaries (the stitch records the boundary each was marked from)."""

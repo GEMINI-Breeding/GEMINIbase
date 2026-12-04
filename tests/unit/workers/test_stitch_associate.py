@@ -65,3 +65,12 @@ def test_plots_marked_from_drone_boundaries_keep_their_plot():
              {"properties": {"plot": "101", "dup": True}, "geometry": {}}]
     lab = by_label(feats)
     assert set(lab) == {"101", "102"} and "dup" not in lab["101"]["properties"]
+
+
+def test_plot_mosaic_takes_either_stitch_name():
+    names = ["v0/full_res_mosaic_temp_plot_1.png", "v0/AgRowStitch_plot-id-2.png",
+             "v0/AgRowStitch_plot-id-1.png", "v0/georeferenced_plot_3_utm.tif",
+             "v0/full_res_mosaic_temp_plot_12.png"]
+    assert associate.plot_mosaic(names, "1") == "v0/full_res_mosaic_temp_plot_1.png"
+    assert associate.plot_mosaic(names, "2") == "v0/AgRowStitch_plot-id-2.png"
+    assert associate.plot_mosaic(names, "3") is None

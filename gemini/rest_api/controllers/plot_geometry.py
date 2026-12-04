@@ -8,7 +8,7 @@ import io
 import json
 import csv
 
-from litestar import Response
+from litestar import Request, Response
 from litestar.handlers import get, post
 from litestar.controller import Controller
 
@@ -860,7 +860,13 @@ class PlotGeometryController(Controller):
         }
 
     @post(path="/versions/delete", sync_to_thread=True)
-    def delete_version(self, data: VersionTargetRequest) -> dict:
+    def delete_version(self, data: VersionTargetRequest, request: Request) -> dict:
+        # Labeled sets (…/labels/{name}) feed shared models: only admins
+        # delete them.
+        if "/labels/" in f"/{data.directory.strip('/')}/":
+            from gemini.rest_api.dependencies import provide_superuser
+
+            provide_superuser(request)
         ok = PlotGeometryVersion.delete_version(
             directory=data.directory, version=data.version
         )

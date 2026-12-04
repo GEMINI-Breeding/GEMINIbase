@@ -8,7 +8,8 @@ import threading
 import time
 from datetime import timedelta
 
-from litestar import Response
+from litestar import Request, Response
+from litestar.exceptions import HTTPException
 from litestar.handlers import get, post, patch, delete
 from litestar.params import Body, Parameter
 from litestar.controller import Controller
@@ -545,18 +546,19 @@ _IMAGE = re.compile(r"\.(png|jpe?g)$", re.IGNORECASE)
 _FRAME = re.compile(r"_frame(\d+)_")
 
 
-def plot_image_files(list_folder, root: str, workers: int = 16) -> list:
-    """Plot images under ``root`` (a site or population folder), walking
-    one level at a time: down to each flight's ``{date}/{platform}/{sensor}/``
-    and then only its plot image folders. ``list_folder(prefix)`` returns
-    ``(sub-folders, files)`` one level down. Of the raw frames' crops, only
-    each plot's best (lowest-numbered) frame is kept."""
+def _children(list_folder, workers: int):
     from concurrent.futures import ThreadPoolExecutor
 
     def children(prefixes):
         with ThreadPoolExecutor(max_workers=workers) as pool:
             return list(pool.map(list_folder, prefixes))
 
+    return children
+
+
+def _sensor_folders(children, root: str) -> list:
+    """Each flight's ``{date}/{platform}/{sensor}/`` folder under ``root``
+    (a site or population folder, or a crop below one)."""
     # Down to the date folders: the root itself, a crop below it, or one
     # more level (a site listing).
     level = [root]
@@ -573,7 +575,35 @@ def plot_image_files(list_folder, root: str, workers: int = 16) -> list:
             break
     # {date}/ -> {platform}/ -> {sensor}/
     sensors = [f for folders, _ in children(dates) for f in folders]
-    sensors = [f for folders, _ in children(sensors) for f in folders]
+    return [f for folders, _ in children(sensors) for f in folders]
+
+
+_ORTHO = re.compile(r"/odm_orthophoto[^/]*\.tiff?$", re.IGNORECASE)
+
+
+def ortho_files(list_folder, root: str, workers: int = 16) -> list:
+    """The orthomosaics (``odm_orthophoto*.tif``, with their ``-Pyramid``
+    copies) in each flight's sensor folder under ``root``, read one level
+    at a time: none of the plot images or frames below are listed."""
+    children = _children(list_folder, workers)
+    sensors = _sensor_folders(children, root)
+    out = [
+        f
+        for _folders, files in children(sensors)
+        for f in files
+        if _ORTHO.search(f["object_name"])
+    ]
+    return sorted(out, key=lambda f: f["object_name"])
+
+
+def plot_image_files(list_folder, root: str, workers: int = 16) -> list:
+    """Plot images under ``root`` (a site or population folder), walking
+    one level at a time: down to each flight's ``{date}/{platform}/{sensor}/``
+    and then only its plot image folders. ``list_folder(prefix)`` returns
+    ``(sub-folders, files)`` one level down. Of the raw frames' crops, only
+    each plot's best (lowest-numbered) frame is kept."""
+    children = _children(list_folder, workers)
+    sensors = _sensor_folders(children, root)
 
     # The sensor folders' children: PlotImages/ and PlotFrames/.
     leaves = []
@@ -607,6 +637,14 @@ def plot_image_files(list_folder, root: str, workers: int = 16) -> list:
             images = [f for _, f in best.values()]
         out.extend(images)
     return sorted(out, key=lambda f: f["object_name"])
+
+def admin_only(request) -> None:
+    """Refuse (403) unless the caller is an admin. A no-op when per-user
+    auth is disabled, like the other admin-only routes."""
+    from gemini.rest_api.dependencies import provide_superuser
+
+    provide_superuser(request)
+
 
 def _thumbnail_too_large(detail: str) -> Response:
     return Response(
@@ -767,18 +805,16 @@ class FileController(Controller):
                 status_code=500,
             )
 
-    @get(path="/plot_images/{file_path:path}", sync_to_thread=True)
-    def list_plot_images(self, file_path: str) -> List[FileMetadata]:
-        """The plot images under a Processed/ site or population folder, for
-        the Analyze Query view: each flight's ``PlotImages/``, the raw
-        frames' ``PlotFrames/straightened/`` (and each other camera's), and
-        the best frame of ``PlotFrames/crops/``.
+    @get(path="/orthos/{file_path:path}", sync_to_thread=True)
+    def list_orthos(self, file_path: str) -> List[FileMetadata]:
+        """The orthomosaics under a Processed/ site or population folder, for
+        the Analyze map's underlay: each flight's ``odm_orthophoto*.tif`` in
+        its ``{date}/{platform}/{sensor}/`` folder. Reads only the folders on
+        the way there (a recursive listing reads every plot frame below and
+        took 35-50 s on a population with 17k of them)."""
+        return self._walk(file_path, ortho_files, "orthomosaics")
 
-        Walks the folders one level at a time and reads only those, so the
-        thousands of frame crops, TIFFs and other files beside them are never
-        listed (a recursive listing of a site took ~8 s, nearly all of it on
-        the server).
-        """
+    def _walk(self, file_path: str, walk, what: str):
         try:
             bucket_name = file_path.split('/')[1]
             if not minio_storage_provider.bucket_exists(bucket_name):
@@ -792,7 +828,7 @@ class FileController(Controller):
             root = '/'.join(file_path.split('/')[2:])
             if root and not root.endswith('/'):
                 root += '/'
-            files = plot_image_files(
+            files = walk(
                 lambda prefix: minio_storage_provider.list_folder(
                     prefix, bucket_name=bucket_name
                 ),
@@ -813,10 +849,24 @@ class FileController(Controller):
             return Response(
                 content=RESTAPIError(
                     error=str(e),
-                    error_description="An error occurred while listing plot images",
+                    error_description=f"An error occurred while listing {what}",
                 ),
                 status_code=500,
             )
+
+    @get(path="/plot_images/{file_path:path}", sync_to_thread=True)
+    def list_plot_images(self, file_path: str) -> List[FileMetadata]:
+        """The plot images under a Processed/ site or population folder, for
+        the Analyze Query view: each flight's ``PlotImages/``, the raw
+        frames' ``PlotFrames/straightened/`` (and each other camera's), and
+        the best frame of ``PlotFrames/crops/``.
+
+        Walks the folders one level at a time and reads only those, so the
+        thousands of frame crops, TIFFs and other files beside them are never
+        listed (a recursive listing of a site took ~8 s, nearly all of it on
+        the server).
+        """
+        return self._walk(file_path, plot_image_files, "plot images")
 
     @get(path="/image-gps/{file_path:path}", sync_to_thread=True)
     def list_image_gps(self, file_path: str) -> ImageGpsResponse:
@@ -1021,7 +1071,8 @@ class FileController(Controller):
     @delete(path="/delete/{file_path:path}", sync_to_thread=True)
     def delete_file(
         self,
-        file_path: str
+        file_path: str,
+        request: Request,
     ) -> None:
         """
         Delete a single file from MinIO.
@@ -1042,6 +1093,10 @@ class FileController(Controller):
                 )
                 return Response(content=error, status_code=404)
             object_name = '/'.join(file_path.split('/')[2:])
+            # Models (weights, their training records, datasets) are shared
+            # by every experiment: only admins delete them.
+            if object_name.startswith("Models/"):
+                admin_only(request)
 
             file_exists = minio_storage_provider.file_exists(
                 object_name=object_name,
@@ -1080,6 +1135,8 @@ class FileController(Controller):
             # unique constraint — so the DELETE is at-most-one-row.
             _drop_experiment_file_row(bucket_name, object_name)
             return None
+        except HTTPException:
+            raise
         except Exception as e:
             error_message = RESTAPIError(
                 error=str(e),
