@@ -201,7 +201,7 @@ class StitchWorker(BaseWorker):
 
     def _run_stitch_job(self, job_id: str, p: dict) -> dict:
         from gemini.workers.amiga.headings import add_direction_columns
-        from gemini.workers.stitch import georef
+        from gemini.workers.stitch import georef, pin
 
         images_prefix = p["images_prefix"].rstrip("/") + "/"
         output_prefix = p["output_prefix"].rstrip("/") + "/"
@@ -328,7 +328,21 @@ class StitchWorker(BaseWorker):
                         info["boundary"] = plot["boundary"]
 
                     tif = outer / f"georeferenced_plot_{pid}_utm.tif"
-                    if georef.georeference_plot(found[0], rows, tif, band=band):
+                    pinned = None
+                    if lanes == 1 and {"lat", "lon"} <= set(rows.columns):
+                        # Tie the mosaic to its own frames' GPS (pin.py); the
+                        # GPS-line georeference below stays as the fallback.
+                        first = rows.assign(_f=names.loc[rows.index]).drop_duplicates("_f")
+                        ties = [(img_dir / f, float(la), float(lo))
+                                for f, la, lo in zip(first["_f"], first["lat"], first["lon"])
+                                if f and (img_dir / f).exists()]
+                        try:
+                            pinned = pin.pin_plot(found[0], ties, tif)
+                        except Exception as exc:  # never lose a plot over this step
+                            logger.warning("Plot %s: frame-tie georeference failed: %s", pid, exc)
+                    if pinned:
+                        info.update(pinned)
+                    if pinned or georef.georeference_plot(found[0], rows, tif, band=band):
                         client.fput_object(STORAGE_BUCKET, output_prefix + tif.name, str(tif),
                                            content_type="image/tiff")
                         utm_tifs.append(tif)
