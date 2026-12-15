@@ -49,6 +49,19 @@ def test_frames_that_cannot_be_registered_each_count_once():
     assert G.pick_tiles(steps) == [0, 1, 2, 3]
 
 
+def test_a_frame_that_cannot_be_registered_takes_its_neighbors_speed():
+    # One washed-out frame in a steady pass: both of its pairs fail, and the
+    # tiles stay where the steady speed puts them (no early tile that would
+    # overlap the last one and count its objects twice).
+    thumbs = _frames(64, 16)
+    rng = np.random.default_rng(5)
+    thumbs[7] = rng.random(thumbs[7].shape).astype(np.float32) - 0.5
+    steps, bad = G.travel_steps(thumbs)
+    assert bad == 2
+    assert all(abs(s - 0.2) < 0.03 for s in steps)
+    assert G.pick_tiles(steps) == [0, 5, 10, 15]
+
+
 def test_stretch_either_way_round():
     frames = ["a", "b", "c", "d", "e"]
     assert G.stretch(frames, "b", "d") == ["b", "c", "d"]

@@ -117,11 +117,21 @@ def test_preset_table_matches_main():
 
 def test_preset_set_matches_main_exactly():
     """We ship exactly the presets the app's Orthomosaic step offers (main's
-    four, plus "Detailed map" and the Quick one for boundaries and raw
-    frames) — no extra tiers, no missing ones. Drift either direction is a
-    regression."""
+    four, plus "Detailed map", the Quick one for boundaries and raw frames,
+    and "Plant height") — no extra tiers, no missing ones. Drift either
+    direction is a regression."""
     assert set(QUALITY_PRESETS.keys()) == {"Draft", "Standard", "High Quality", "Ultra", "Detailed map",
-                                           "Quick (boundaries + raw frames)"}
+                                           "Quick (boundaries + raw frames)", "Plant height"}
+
+
+def test_plant_height_preset_builds_a_dense_surface_model():
+    """Canopy height is read from the DSM: the Plant height preset must not
+    take the sparse (fast-orthophoto) path, and its DSM must be as fine as
+    its orthophoto."""
+    out = _apply_quality_preset("Plant height")
+    assert _opt("fast-orthophoto", out) in (None, False)
+    assert _opt("pc-quality", out) == "high"
+    assert _opt("dem-resolution", out) == _opt("orthophoto-resolution", out) == 2
 
 
 def test_preset_carries_orthophoto_and_dem_resolution():

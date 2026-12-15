@@ -139,6 +139,17 @@ QUALITY_PRESETS: dict[str, list[dict]] = {
         {"name": "orthophoto-resolution", "value": 1},
         {"name": "dem-resolution", "value": 5},
     ],
+    # Plant height: a dense point cloud and a fine surface model (DSM), which
+    # canopy height (EXTRACT_TRAITS: canopy top minus bare soil in each plot)
+    # is read from. The sparse Quick map and the light point cloud of Draft
+    # give heights too rough to compare plots.
+    "Plant height": [
+        {"name": "feature-quality", "value": "high"},
+        {"name": "pc-quality", "value": "high"},
+        {"name": "skip-3dmodel", "value": True},
+        {"name": "orthophoto-resolution", "value": 2},
+        {"name": "dem-resolution", "value": 2},
+    ],
 }
 
 
