@@ -346,7 +346,7 @@ def _one_sensor(client, bucket, other, files, by_name, primary, raw, plots, out_
             _put_tif(client, bucket, entry["straightened"], np.where(seen, values, np.nan))
             if is_temp and pl.get("_plant") is not None:
                 frac = C.plant_fraction(pl["_plant"], (w, h))
-                entry["canopy"] = C.canopy_from_fraction(values, frac, seen & in_plot)
+                entry["canopy"] = C.canopy_from_fraction(values, frac, seen & in_plot, gsd_cm=gsd * 100)
         flats.append((entry, values, seen))
 
     # Colour every preview on one scale, so plots compare by eye.

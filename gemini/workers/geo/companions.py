@@ -296,27 +296,56 @@ def plant_fraction(plant: np.ndarray, size: tuple[int, int]) -> np.ndarray:
 
 
 def _neighbourhood(a: np.ndarray, r: int, fn) -> np.ndarray:
-    """``fn`` (np.minimum / np.maximum) over each cell's (2r+1)² neighbourhood, edges repeated."""
-    p = np.pad(a, r, mode="edge")
-    out = a.copy()
+    """``fn`` (np.minimum / np.maximum) over each cell's (2r+1)² neighbourhood, edges repeated
+    (rows, then columns: the same square, in 4r+2 passes rather than (2r+1)²)."""
+    if r <= 0:
+        return a.copy()
     H, W = a.shape
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            out = fn(out, p[r + dy:r + dy + H, r + dx:r + dx + W])
-    return out
+    p = np.pad(a, ((0, 0), (r, r)), mode="edge")
+    out = a.copy()
+    for d in range(-r, r + 1):
+        out = fn(out, p[:, r + d:r + d + W])
+    p = np.pad(out, ((r, r), (0, 0)), mode="edge")
+    res = out.copy()
+    for d in range(-r, r + 1):
+        res = fn(res, p[r + d:r + d + H, :])
+    return res
+
+
+# How far from soil a thermal cell must be to count as canopy. The thermal view lines up with
+# the RGB plant mask to within a few centimetres (it differs plot to plot), and a reading blends
+# its neighbours; a plant cell closer to soil than that reads warm. On the 2026 cowpea flights
+# (0.5 cm thermal cells) 4 cm took the canopy's dependence on plant cover away on sparse dates.
+EDGE_CM = (4.0, 2.0)
+EDGE_MIN_CELLS = 100
 
 
 def canopy_from_fraction(temp: np.ndarray, plant: np.ndarray, valid: np.ndarray, pure: float = 0.8,
-                         bare: float = 0.1, min_cells: int = 10, reach: int = 1) -> dict:
+                         bare: float = 0.1, min_cells: int = 10, reach: int = 1,
+                         gsd_cm: Optional[float] = None, edge_cm: tuple[float, ...] = EDGE_CM,
+                         edge_min_cells: int = EDGE_MIN_CELLS) -> dict:
     """A plot's canopy temperature from its thermal cells: the cells that are nearly all plant
-    — and whose neighbours are too, within ``reach`` cells, since a thermal reading blends its
-    neighbours' (lens blur, resampling); a cell next to soil reads warmer — and, for comparison,
-    the nearly bare ones. Few such cells (a sparse canopy): cells over half plant, as
-    ``plant_cells_rule`` says."""
+    — and whose neighbours are too, since a thermal reading blends its neighbours' (lens blur,
+    resampling) and the thermal view sits a few centimetres off the RGB one; a cell next to
+    soil reads warmer — and, for comparison, the nearly bare ones.
+
+    With ``gsd_cm`` (the thermal cell size) the neighbours are those within each distance of
+    ``edge_cm`` in turn, the first leaving at least ``edge_min_cells`` cells; else within
+    ``reach`` cells. Few such cells (a sparse canopy): cells over half plant. ``plant_cells_rule``
+    says which rule a plot used."""
     t = temp.astype(np.float64)
     ok = valid & np.isfinite(t) & (t > -80) & (t < 150)
-    rule = f">= {pure} with neighbours"
-    canopy = ok & (_neighbourhood(plant, reach, np.minimum) >= pure)
+    canopy = None
+    if gsd_cm and gsd_cm > 0:
+        for cm in edge_cm:
+            r = max(1, int(round(cm / gsd_cm)))
+            c = ok & (_neighbourhood(plant, r, np.minimum) >= pure)
+            if c.sum() >= edge_min_cells:
+                canopy, rule = c, f">= {pure} within {cm:g} cm"
+                break
+    if canopy is None:
+        rule = f">= {pure} with neighbours"
+        canopy = ok & (_neighbourhood(plant, reach, np.minimum) >= pure)
     if canopy.sum() < min_cells:
         canopy, rule = ok & (plant >= 0.5), ">= 0.5 (few cells all plant)"
     soil = ok & (_neighbourhood(plant, reach, np.maximum) <= bare)

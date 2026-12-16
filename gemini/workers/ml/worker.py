@@ -81,6 +81,13 @@ def _resolve_model_spec(client, parameters: dict):
     spec.validate()  # fail on bad config before downloading anything
     if spec.source == "local_weights":
         spec.weights_path = _download_weights(client, spec.weights_path)
+        from gemini.workers.ml import crop_classifier
+
+        bundle = crop_classifier.load_bundle(spec.weights_path)
+        if bundle is not None:
+            # A crop classifier: its detector proposes, it sorts (crop_classifier.py).
+            spec.crop_bundle = bundle
+            spec.proposer_local = _download_weights(client, bundle["proposer"])
     elif spec.is_sam3:
         spec.weights_path = _sam3_weights(client, spec.api_key)
     return spec
@@ -109,6 +116,11 @@ def _predict(spec, image_path: str, parameters: dict) -> list:
         return run_classification_on_image(
             image_path, spec, top_k=int(parameters.get("top_k", 5))
         )
+    bundle = getattr(spec, "crop_bundle", None)
+    if bundle is not None:
+        from gemini.workers.ml import crop_classifier
+
+        return crop_classifier.predict(bundle, spec.proposer_local, image_path, prediction_floor(parameters))
     return run_inference_on_image(
         image_path=image_path,
         # Saved down to a low floor, counted at the job's threshold: a recount
@@ -337,12 +349,30 @@ class MlWorker(BaseWorker):
 
         workdir = Path(tempfile.mkdtemp(prefix="gemi-train-"))
         try:
+            if self._is_crop_classifier_job(client, parameters):
+                from gemini.workers.ml import crop_classifier
+
+                return crop_classifier.train(parameters, fetch, upload, progress, workdir, job_id=job_id)
             return training.train(parameters, fetch, upload, progress, workdir,
                                   base_weights=prompted.ensure_weights, job_id=job_id)
         finally:
             import shutil
 
             shutil.rmtree(workdir, ignore_errors=True)
+
+    @staticmethod
+    def _is_crop_classifier_job(client, parameters: dict) -> bool:
+        """A crop classifier is trained when asked for, or as a new version of one."""
+        if parameters.get("kind") == "crop_classifier":
+            return True
+        if parameters.get("kind") or not parameters.get("base_weights_path"):
+            return False
+        from gemini.workers.ml import crop_classifier
+
+        try:
+            return crop_classifier.is_bundle(_download_weights(client, parameters["base_weights_path"]))
+        except Exception:  # noqa: BLE001 — a missing file fails later with the trainer's own message
+            return False
 
     def _describe(self, job_id: str, client, image_path: str, p: dict, progress) -> dict:
         """Labelling: every object matching a description on one image, as

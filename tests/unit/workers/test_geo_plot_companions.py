@@ -246,3 +246,32 @@ def test_flight_alignment_finds_the_pairs_that_agree_among_stray_ones():
         C.flight_alignment(good[:2] + stray)
     with pytest.raises(ValueError):                   # a score above 1 is a rounding artefact, not a match
         C.flight_alignment([C.Alignment(1.0, 1.0, 1.0, 6246.0)] * 3)
+
+
+def _edge_field():
+    """A plot with one 10 cm plant on bare soil, 0.5 cm thermal cells: leaf 28 °C, soil 50 °C,
+    and the thermal reading blurred 2 cm into the leaf's edge (what misregistration does)."""
+    plant = np.zeros((120, 120), np.float32)
+    plant[40:80, 40:80] = 1.0
+    temp = np.full(plant.shape, 50.0)
+    temp[40:80, 40:80] = 28.0
+    for k in range(4):                      # 2 cm of warm rim inside the leaf
+        temp[40 + k:80 - k, 40 + k] = temp[40 + k:80 - k, 79 - k] = 40.0
+        temp[40 + k, 40 + k:80 - k] = temp[79 - k, 40 + k:80 - k] = 40.0
+    return temp, plant, np.ones(plant.shape, bool)
+
+
+def test_canopy_keeps_its_distance_from_soil():
+    temp, plant, valid = _edge_field()
+    near = C.canopy_from_fraction(temp, plant, valid)                 # within one cell
+    far = C.canopy_from_fraction(temp, plant, valid, gsd_cm=0.5)      # within 4 cm
+    assert near["canopy_mean_c"] > 30.0
+    assert far["canopy_mean_c"] == pytest.approx(28.0, abs=0.01)
+    assert far["plant_cells_rule"] == ">= 0.8 within 4 cm"
+
+
+def test_small_plants_fall_back_to_a_shorter_distance():
+    temp, plant, valid = _edge_field()
+    # at 0.25 cm cells, 4 cm leaves 8x8 cells (< 100), 2 cm leaves 24x24
+    out = C.canopy_from_fraction(temp, plant, valid, gsd_cm=0.25)
+    assert out["plant_cells_rule"] == ">= 0.8 within 2 cm"
