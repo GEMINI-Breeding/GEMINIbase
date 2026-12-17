@@ -13,6 +13,9 @@ from gemini.workers.ml.trait_extraction import (  # noqa: E402
     estimate_canopy_temperature,
     estimate_height_from_dem,
     extract_traits_from_ortho,
+    height_trait_name,
+    parse_temp_stat,
+    temp_trait_name,
 )
 
 
@@ -199,3 +202,32 @@ def test_extract_traits_reports_canopy_temperature(tmp_path):
         boundary_geojson_path=str(tmp_path / "b.geojson"),
     )
     assert records[0]["Temp_veg_avg_C"] is None
+
+
+def test_trait_names_for_other_statistics():
+    assert height_trait_name(95) == "Height_95p_meters"
+    assert height_trait_name(50) == "Height_50p_meters"
+    assert temp_trait_name("mean") == "Temp_veg_avg_C"
+    assert temp_trait_name("median") == "Temp_veg_median_C"
+    assert temp_trait_name("25th percentile") == "Temp_veg_25p_C"
+    assert parse_temp_stat("25p") == "25p"
+    with pytest.raises(ValueError):
+        parse_temp_stat("hottest")
+
+
+def test_canopy_temperature_median_and_percentile():
+    th = np.array([[20.0, 22.0, 24.0, 40.0]])
+    veg = np.full((1, 4), 255, np.uint8)
+    assert estimate_canopy_temperature(th, veg) == pytest.approx(26.5)
+    assert estimate_canopy_temperature(th, veg, stat="median") == pytest.approx(23.0)
+    assert estimate_canopy_temperature(th, veg, stat="0p".replace("0", "1")) < 21
+
+
+def test_height_percentile_moves_the_canopy_top():
+    dem = np.full((20, 20), 10.0)
+    dem[:, :10] = np.linspace(10.2, 11.0, 10)  # canopy rows 0.2–1.0 m above ground
+    veg = np.zeros((20, 20), np.uint8)
+    veg[:, :10] = 255
+    h95 = estimate_height_from_dem(dem, veg)
+    h50 = estimate_height_from_dem(dem, veg, percentile=50)
+    assert h50 < h95

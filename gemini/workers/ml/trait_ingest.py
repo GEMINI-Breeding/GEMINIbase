@@ -697,8 +697,12 @@ def ingest_extracted_traits(
     timestamp: Optional[datetime] = None,
     run_id: Optional[str] = None,
     label: Optional[str] = None,
+    trait_columns: Optional[Iterable[tuple[str, str]]] = None,
 ) -> dict:
     """Ingest the EXTRACT_TRAITS GeoJSON into `trait_records`.
+
+    ``trait_columns`` replaces the default allow-list when the run chose
+    another height percentile or temperature statistic.
 
     Thin wrapper over `ingest_trait_features` with the fixed
     EXTRACT_TRAITS column allow-list. ``label`` separates runs that share
@@ -709,7 +713,7 @@ def ingest_extracted_traits(
         http,
         output_path=output_path,
         geojson=geojson,
-        trait_columns=EXTRACTED_TRAIT_COLUMNS,
+        trait_columns=tuple(trait_columns) if trait_columns else EXTRACTED_TRAIT_COLUMNS,
         source="EXTRACT_TRAITS",
         timestamp=timestamp,
         run_id=run_id,

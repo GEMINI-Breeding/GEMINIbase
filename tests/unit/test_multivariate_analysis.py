@@ -1014,3 +1014,60 @@ def test_fetch_long_fills_accession_from_the_plot(monkeypatch):
     df, _ = mv._fetch_long(mv.MultivariateRequest(trait_names=["t"]))
     assert asked == [{"p1"}]
     assert dict(zip(df["plot_number"], df["accession_name"])) == {1: "NE-80-21-74", 2: "A"}
+
+
+def test_on_date_keeps_season_and_nearest_traits(monkeypatch):
+    """One date's analysis keeps season-wide traits (yield) and dated hand
+    measurements whose closest flight is that date."""
+    from datetime import date as _date
+
+    import pandas as pd
+
+    from gemini.rest_api.controllers import multivariate_analysis as mv
+
+    monkeypatch.setattr(
+        mv, "_trait_date_scopes", lambda names: {"Yield": "season", "Height": "nearest"}
+    )
+    df = pd.DataFrame(
+        [
+            {"trait_name": "cover", "collection_date": "2026-08-31", "trait_value": 0.7},
+            {"trait_name": "cover", "collection_date": "2026-09-08", "trait_value": 0.8},
+            {"trait_name": "Yield", "collection_date": "2026-12-04", "trait_value": 900},
+            {"trait_name": "Height", "collection_date": "2026-09-02", "trait_value": 0.5},
+            {"trait_name": "Height", "collection_date": "2026-09-07", "trait_value": 0.6},
+        ]
+    )
+    got = mv._on_date(df, _date(2026, 8, 31))
+    assert sorted(zip(got["trait_name"], got["trait_value"])) == [
+        ("Height", 0.5),
+        ("Yield", 900),
+        ("cover", 0.7),
+    ]
+
+
+def test_pca_leaves_out_a_sparse_trait():
+    """A trait with values on few rows (another crop's trait) is left out of
+    PCA and named, instead of emptying every row."""
+    import numpy as np
+    import pandas as pd
+
+    from gemini.rest_api.controllers import multivariate_analysis as mv
+
+    rng = np.random.default_rng(0)
+    n = 20
+    wide = pd.DataFrame(
+        {
+            "plot_id": [f"p{i}" for i in range(n)],
+            "accession_name": [f"g{i % 5}" for i in range(n)],
+            "a": rng.normal(size=n),
+            "b": rng.normal(size=n),
+            "c": rng.normal(size=n),
+            "sparse": [1.0, 2.0] + [np.nan] * (n - 2),
+            "empty": [np.nan] * n,
+        }
+    )
+    r = mv._run_pca(wide, ["a", "b", "c", "sparse", "empty"], "plot")
+    assert r.status == "ok"
+    assert r.trait_names == ["a", "b", "c"]
+    assert r.dropped_traits == ["sparse", "empty"]
+    assert len(r.scores) == n and r.n_rows_total == n
