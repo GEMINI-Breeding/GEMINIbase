@@ -94,6 +94,12 @@ def test_trains_saves_and_counts(tmp_path):
     assert th["count_mae"] < 0.5
     # Each date has 3 plots and at least 6 objects: under the per-date minimum.
     assert th["count_threshold_by_date"] == {}
+    # Every plot's out-of-fold scores are saved, for the app's model check.
+    plots = lineage["oof_plots"]
+    assert len(plots) == 6 and {p["date"] for p in plots} == {"2026-07-13", "2026-07-14"}
+    assert all(set(p) >= {"image", "labeled", "count", "count_date", "scores"} for p in plots)
+    assert set(lineage["metrics_by_date"]) == {"2026-07-13", "2026-07-14"}
+    assert out["metrics_by_date"] == lineage["metrics_by_date"]
 
     CC._bundles.clear()
     bundle = CC.load_bundle(str(model))

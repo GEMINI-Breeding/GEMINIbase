@@ -428,8 +428,40 @@ def train(params: dict, fetch: Callable[[str, str], None], upload: Callable[[str
                 by_date[d] = t
     counted = sum(sum(1 for c in oof[i] if c >= (by_date.get(per_image[i]["date"], thr))) for i in oof)
     labeled = sum(it["n"] for it in per_image)
-    mae = sum(abs(sum(1 for c in oof[i] if c >= by_date.get(per_image[i]["date"], thr)) - per_image[i]["n"])
-              for i in oof) / max(1, len(oof))
+
+    # Honest per-plot counts: each plot's date threshold is matched on the
+    # other plots of its date (leave one plot out), as the app's model check
+    # scores detectors; dates without enough other plots use the overall one.
+    def loo_date_thr(i: int) -> Optional[float]:
+        d = per_image[i]["date"]
+        others = [all_rows[j] for j in range(len(per_image)) if j != i and per_image[j]["date"] == d]
+        if d == "undated" or not others:
+            return None
+        if len(others) < MIN_DATE_PLOTS and sum(n for _, n in others) < MIN_DATE_OBJECTS:
+            return None
+        return match_threshold(others)
+
+    oof_plots = []
+    for i, it in enumerate(per_image):
+        t = loo_date_thr(i)
+        oof_plots.append({
+            "image": images[i]["file_name"], "date": it["date"], "labeled": it["n"],
+            "count": sum(1 for c in oof[i] if c >= thr),
+            "count_date": sum(1 for c in oof[i] if c >= (t if t is not None else thr)),
+            # scores on the plot when it was left out (the model check reads these like a
+            # detector's confidences on fresh plots)
+            "scores": [round(float(c), 3) for c in oof[i] if c >= 0.05],
+        })
+    mae = sum(abs(p["count_date"] - p["labeled"]) for p in oof_plots) / max(1, len(oof_plots))
+    metrics_by_date = {}
+    for d in dates:
+        ps = [p for p in oof_plots if p["date"] == d]
+        metrics_by_date[d] = {
+            "plots": len(ps), "labeled": sum(p["labeled"] for p in ps),
+            "count": sum(p["count_date"] for p in ps),
+            "count_mae": round(sum(abs(p["count_date"] - p["labeled"]) for p in ps) / len(ps), 3),
+            "count_mae_one_threshold": round(sum(abs(p["count"] - p["labeled"]) for p in ps) / len(ps), 3),
+        }
 
     progress(95, {"stage": "saving the model"})
     weights_path = f"Models/weights/{int(time.time() * 1000)}-{_safe(name)}.pt"
@@ -449,7 +481,8 @@ def train(params: dict, fetch: Callable[[str, str], None], upload: Callable[[str
         "proposer_recall": round(found / total, 3) if total else None,
         "parent": parent, "base": "crop classifier", "version_of": params.get("version_of") or None,
         "objects_by_source": {}, "images_by_date": images_by_date, "metrics": {"count_mae": round(mae, 3)},
-        "metrics_by_date": {}, "thresholds": thresholds, "coco_path": params.get("coco_path"),
+        "metrics_by_date": metrics_by_date, "oof_plots": oof_plots, "thresholds": thresholds,
+        "coco_path": params.get("coco_path"),
         "classes": [cls], "label_sets": [str(d) for d in (params.get("label_sets") or [])],
         "objects": labeled, "images_train": len(per_image), "images_val": len(per_image),
         "validation_is_training": False, "augment": {"views": VIEWS, "flip_averaging": True},
@@ -464,7 +497,7 @@ def train(params: dict, fetch: Callable[[str, str], None], upload: Callable[[str
         "kind": "crop_classifier", "task_type": "detection", "base": "crop classifier",
         "proposer": proposer, "proposer_recall": lineage["proposer_recall"],
         "device": "GPU" if torch.cuda.is_available() else "CPU",
-        "metrics": lineage["metrics"], "metrics_by_date": {}, "thresholds": thresholds,
+        "metrics": lineage["metrics"], "metrics_by_date": metrics_by_date, "thresholds": thresholds,
         "parent": parent, "version_of": lineage["version_of"],
         "images_train": len(per_image), "images_val": len(per_image), "objects": labeled,
         "classes": [cls], "images_by_date": images_by_date, "validation_is_training": False,
