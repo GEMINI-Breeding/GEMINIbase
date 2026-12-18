@@ -100,13 +100,29 @@ class _Embedder:
         self.m = CLIPModel.from_pretrained(CLIP_ID).to(self.dev).eval()
         self.p = CLIPProcessor.from_pretrained(CLIP_ID)
 
+    def pixels(self, crops):
+        """CLIP's input for a batch. Crops already 224 x 224 RGB (as _crop makes
+        them) need only scaling and normalizing, which the processor would do
+        after a resize and center crop that change nothing; doing it here, as
+        one tensor operation on the device, is many times faster."""
+        import numpy as np
+        import torch
+
+        if all(c.size == (224, 224) and c.mode == "RGB" for c in crops):
+            x = torch.from_numpy(np.stack([np.asarray(c) for c in crops])).to(self.dev)
+            x = x.permute(0, 3, 1, 2).float() / 255.0
+            mean = torch.tensor(self.p.image_processor.image_mean, device=self.dev).view(1, 3, 1, 1)
+            std = torch.tensor(self.p.image_processor.image_std, device=self.dev).view(1, 3, 1, 1)
+            return (x - mean) / std
+        return self.p(images=crops, return_tensors="pt")["pixel_values"].to(self.dev)
+
     def __call__(self, crops):
         import torch
 
         out = []
         with torch.no_grad():
             for i in range(0, len(crops), 256):
-                x = self.p(images=crops[i:i + 256], return_tensors="pt")["pixel_values"].to(self.dev)
+                x = self.pixels(crops[i:i + 256])
                 f = self.m.get_image_features(pixel_values=x)
                 out.append(torch.nn.functional.normalize(f, dim=-1).cpu())
         return torch.cat(out) if out else torch.zeros(0, 512)
@@ -180,6 +196,29 @@ def features(im, views: Sequence[Tuple[Box, Optional[dict], str]]):
     return torch.cat([e(tight), e(wide), torch.tensor(np.stack(cols))], 1)
 
 
+def tta_features(im, boxes: Sequence[Box]):
+    """Features of every box in each TTA view, as [len(TTA), n, 1048]: the same
+    values as ``features`` with (box, None, g) for each view, but each box is
+    cropped once and all views go through CLIP in one pass."""
+    import numpy as np
+    import torch
+
+    if not boxes:
+        return torch.zeros(len(TTA), 0, 512 * 2 + 24)
+    tight, wide, cols = [], [], []
+    for b in boxes:
+        x0, y0, x1, y1 = [int(v) for v in b]
+        tight.append(_crop(im, b, 1.2))
+        wide.append(_crop(im, b, 4.0))
+        cols.append(_hist(im.crop((x0, y0, max(x0 + 2, x1), max(y0 + 2, y1)))))
+    crops = [_geom(c, g) for g in TTA for c in tight] + [_geom(c, g) for g in TTA for c in wide]
+    e = embedder()(crops)
+    n, v = len(boxes), len(TTA)
+    t, w = e[: n * v].reshape(v, n, -1), e[n * v:].reshape(v, n, -1)
+    h = torch.tensor(np.stack(cols)).unsqueeze(0).expand(v, n, -1)
+    return torch.cat([t, w, h], 2)
+
+
 def random_view(rng: random.Random, b: Box) -> Tuple[Box, dict, str]:
     x0, y0, x1, y1 = b
     w, h = x1 - x0, y1 - y0
@@ -224,7 +263,7 @@ def score(w, b, views_feats: List) -> List[float]:
 def tta_scores(im, boxes: List[Box], w, b) -> List[float]:
     if not boxes:
         return []
-    return score(w, b, [features(im, [(bx, None, g) for bx in boxes]) for g in TTA])
+    return score(w, b, list(tta_features(im, boxes)))
 
 
 # ---------------------------------------------------------------------------

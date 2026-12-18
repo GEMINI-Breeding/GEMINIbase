@@ -126,3 +126,14 @@ def test_match_threshold_follows_counts():
 def test_labels_match_one_to_one():
     props = [((0, 0, 10, 10), 0.9), ((1, 1, 11, 11), 0.5), ((50, 50, 60, 60), 0.4)]
     assert CC.label_boxes(props, [(0, 0, 10, 10)]) == [1, 0, 0]
+
+
+def test_tta_features_match_features(tmp_path):
+    img = tmp_path / "x.png"
+    _image(img, 2)
+    im = Image.open(img).convert("RGB")
+    boxes = RED + GREEN[:2]
+    fast = CC.tta_features(im, boxes)
+    for v, g in enumerate(CC.TTA):
+        slow = CC.features(im, [(b, None, g) for b in boxes])
+        assert torch.allclose(fast[v], slow, atol=1e-6)

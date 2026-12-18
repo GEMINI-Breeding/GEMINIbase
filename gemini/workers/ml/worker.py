@@ -334,6 +334,8 @@ class MlWorker(BaseWorker):
     def _train_model_job(self, job_id: str, parameters: dict) -> dict:
         from gemini.workers.ml import prompted, training
 
+        if parameters.get("kind") in ("crop_features", "crop_refit"):
+            return self._crop_loop_job(job_id, parameters)
         if not parameters.get("coco_path"):
             raise ValueError("TRAIN_MODEL needs coco_path: the labelled set as COCO JSON in storage.")
         client = _get_minio_client()
@@ -355,6 +357,32 @@ class MlWorker(BaseWorker):
                 return crop_classifier.train(parameters, fetch, upload, progress, workdir, job_id=job_id)
             return training.train(parameters, fetch, upload, progress, workdir,
                                   base_weights=prompted.ensure_weights, job_id=job_id)
+        finally:
+            import shutil
+
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def _crop_loop_job(self, job_id: str, parameters: dict) -> dict:
+        """Cache a detector's proposals and features, or refit a crop
+        classifier on answers from the cache (crop_loop.py)."""
+        from gemini.workers.ml import crop_loop
+
+        client = _get_minio_client()
+
+        def fetch(object_path: str, dest: str) -> None:
+            client.fget_object(STORAGE_BUCKET, object_path, dest)
+
+        def upload(local: str, object_path: str) -> None:
+            client.fput_object(STORAGE_BUCKET, object_path, local)
+
+        def progress(pct: float, detail: dict) -> None:
+            self.report_progress(job_id, round(pct, 1), detail)
+
+        workdir = Path(tempfile.mkdtemp(prefix="gemi-croploop-"))
+        try:
+            if parameters["kind"] == "crop_features":
+                return crop_loop.prepare(parameters, fetch, upload, progress, workdir)
+            return crop_loop.refit(parameters, fetch, upload, progress, workdir, job_id=job_id)
         finally:
             import shutil
 
