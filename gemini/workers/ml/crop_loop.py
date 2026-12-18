@@ -433,6 +433,7 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
         progress(30, {"stage": "fitting the classifier"})
         w, b = CC.fit(Xt, Yt)
 
+    held_out = {str(k) for k in (params.get("checks") or {})}
     progress(50, {"stage": f"scoring {len(scope)} plot-dates"})
     scores: Dict[str, dict] = {}
     rows: List[dict] = []
@@ -446,7 +447,8 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
         scores[image] = {"date": entries[image]["date"], "score": round(float(sum(p)), 3),
                          "proposals": len(p)}
         done = answered.get(image, set())
-        if answers.get(image, {}).get("complete"):
+        # Held-out plots (the checks) score the loop: never ask about them.
+        if answers.get(image, {}).get("complete") or image in held_out:
             continue
         for i, (bx, c, pv) in enumerate(zip(boxes, conf, p)):
             if i not in done:

@@ -173,3 +173,19 @@ def test_refit_cold_start_pages_from_detector(tmp_path):
         assert SLOTS[0] not in [tuple(t["box"]) for t in r["unsure"] if t["image"] == images[0][0]] or not answers
     with pytest.raises(ValueError, match="before saving"):
         CL.refit({"feature_key": key, "answers": {}, "save_as": "x"}, fetch, upload, lambda *a: None, _work(tmp_path))
+
+
+def test_refit_never_asks_about_held_out_plots(tmp_path):
+    """Plots that check the loop (held-out test plots) are scored but never
+    offered as tiles: an answer there would leak into the check."""
+    store, images = _store(tmp_path, plots=4)
+    fetch, upload = _io(store)
+    key = CL.prepare({"proposer_weights_path": "detector.pt", "images": [n for n, _ in images]},
+                     fetch, upload, lambda *a: None, _work(tmp_path))["feature_key"]
+    held = images[2][0]
+    for answers in ({}, {images[0][0]: {"yes": [SLOTS[0]], "no": [SLOTS[7]]}}):
+        r = CL.refit({"feature_key": key, "answers": answers, "loop": f"held-{len(answers)}", "page": 50,
+                      "checks": {held: 3}}, fetch, upload, lambda *a: None, _work(tmp_path))
+        assert all(t["image"] != held for t in r["unsure"])
+        if not answers:  # cold start: every box is in the unsure band, held-out ones left out
+            assert len(r["unsure"]) == 3 * len(SLOTS)
