@@ -419,13 +419,19 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
             for v in range(feats.shape[0]):
                 X.append(torch.from_numpy(feats[v][idx].astype(np.float32)))
                 Y.append(torch.tensor([labels[i] for i in idx], dtype=torch.long))
-    if not X:
-        raise ValueError("No answer matched a cached proposal: answer some tiles first.")
-    Xt, Yt = torch.cat(X), torch.cat(Y)
-    if int(Yt.sum()) == 0 or int(Yt.sum()) == len(Yt):
-        raise ValueError("The answers need at least one yes and one no to fit the classifier.")
-    progress(30, {"stage": "fitting the classifier"})
-    w, b = CC.fit(Xt, Yt)
+    # Cold start: with no answers yet (a loop started from scratch), or only
+    # one kind, there is nothing to fit; the first page comes from the
+    # detector's own confidence, and the classifier takes over once answered.
+    cold = not X
+    if not cold:
+        Xt, Yt = torch.cat(X), torch.cat(Y)
+        cold = int(Yt.sum()) == 0 or int(Yt.sum()) == len(Yt)
+    if cold and params.get("save_as"):
+        raise ValueError("Answer at least one page (some yes and some no) before saving the classifier.")
+    w = b = None
+    if not cold:
+        progress(30, {"stage": "fitting the classifier"})
+        w, b = CC.fit(Xt, Yt)
 
     progress(50, {"stage": f"scoring {len(scope)} plot-dates"})
     scores: Dict[str, dict] = {}
@@ -435,7 +441,8 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
         if len(boxes) == 0:
             scores[image] = {"date": entries[image]["date"], "score": 0.0, "proposals": 0}
             continue
-        p = CC.score(w, b, [torch.from_numpy(feats[v].astype(np.float32)) for v in range(feats.shape[0])])
+        p = ([float(c) for c in conf] if cold else
+             CC.score(w, b, [torch.from_numpy(feats[v].astype(np.float32)) for v in range(feats.shape[0])]))
         scores[image] = {"date": entries[image]["date"], "score": round(float(sum(p)), 3),
                          "proposals": len(p)}
         done = answered.get(image, set())
@@ -448,6 +455,19 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
                              "proposer_confidence": round(float(c), 3)})
 
     loop = str(params.get("loop") or "")
+    if cold:
+        dates = sorted({s["date"] for s in scores.values()})
+        active = [str(d) for d in (params.get("active_dates") or dates)]
+        unsure = _pick_unsure(rows, sorted(active, key=lambda d: answers_by_date.get(d, 0)),
+                              int(params.get("page") or PAGE))
+        n_answers = sum(answers_by_date.values())
+        return {"kind": "crop_refit", "feature_key": key, "loop": loop or None, "cold_start": True,
+                "answers": n_answers, "answers_by_date": answers_by_date, "trained_on": 0,
+                "plot_dates": len(scores), "by_date": {}, "rho": None, "history": [],
+                "stop": {"stop": False, "missing": ["answer the first page"], "answers": n_answers,
+                         "short_dates": {}, "last_rho": None},
+                "checks_by_date": {}, "unsure": unsure, "scores_path": None, "weights_path": None,
+                "index": "relative"}
     state_obj = f"{LOOP_ROOT}/{_sha(loop or key)}/state.json"
     state = _read_json(fetch, workdir, state_obj) or {"history": []}
     prev = state.get("scores") or {}

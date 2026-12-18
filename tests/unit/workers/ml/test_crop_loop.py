@@ -158,11 +158,18 @@ def test_spearman():
     assert CL.spearman([1, 2], [1, 2]) is None
 
 
-def test_refit_needs_both_answers(tmp_path):
+def test_refit_cold_start_pages_from_detector(tmp_path):
+    """No answers yet, or only yes: no classifier to fit. The first page comes
+    from the detector's confidence, spread over dates, and nothing can be saved."""
     store, images = _store(tmp_path, plots=2)
     fetch, upload = _io(store)
     key = CL.prepare({"proposer_weights_path": "detector.pt", "images": [n for n, _ in images]},
                      fetch, upload, lambda *a: None, _work(tmp_path))["feature_key"]
-    with pytest.raises(ValueError, match="one yes and one no"):
-        CL.refit({"feature_key": key, "answers": {images[0][0]: {"yes": [SLOTS[0]]}}},
-                 fetch, upload, lambda *a: None, _work(tmp_path))
+    for answers in ({}, {images[0][0]: {"yes": [SLOTS[0]]}}):
+        r = CL.refit({"feature_key": key, "answers": answers, "loop": "cold", "page": 5},
+                     fetch, upload, lambda *a: None, _work(tmp_path))
+        assert r["cold_start"] is True and r["stop"]["stop"] is False and r["weights_path"] is None
+        assert len(r["unsure"]) == 5 and all(t["p"] == pytest.approx(0.3) for t in r["unsure"])
+        assert SLOTS[0] not in [tuple(t["box"]) for t in r["unsure"] if t["image"] == images[0][0]] or not answers
+    with pytest.raises(ValueError, match="before saving"):
+        CL.refit({"feature_key": key, "answers": {}, "save_as": "x"}, fetch, upload, lambda *a: None, _work(tmp_path))
