@@ -309,7 +309,50 @@ def date_checks(scores: Dict[str, dict], checks: Dict[str, float]) -> Dict[str, 
         r = spearman(sc, hand)
         out[d] = {"plots": len(pairs), "rho": None if r is None else round(r, 3),
                   "index_per_object": round(sum(sc) / sum(hand), 3) if sum(hand) else None}
+        out[d].update(calibration(pairs, r))
     return out
+
+
+def _factor(pairs: List[Tuple[float, float]]) -> Optional[float]:
+    """Hand count per index unit, fitted through the origin."""
+    den = sum(s * s for s, _ in pairs)
+    return sum(s * h for s, h in pairs) / den if den > 0 else None
+
+
+def calibration(pairs: List[Tuple[float, float]], rho: Optional[float],
+                min_plots: int = STOP_MIN_CHECKS, min_rho: float = STOP_CHECK_RHO) -> dict:
+    """Turning a date's index into counts from its held-out plots.
+
+    count = factor x index, the factor fitted through the origin on the
+    date's held-out plots (index, hand count). A date is calibrated only
+    when it has enough plots and their ranking agrees with the hand counts:
+    a factor fitted where the order is wrong would make counts that look
+    exact and are not. ``loo_error`` is the leave-one-out error: each plot
+    predicted from a factor fitted on the others, as the median and mean
+    absolute difference from its hand count."""
+    a = _factor(pairs)
+    ok = a is not None and len(pairs) >= min_plots and rho is not None and rho >= min_rho
+    out: dict = {"calibrated": bool(ok), "factor": None if a is None else round(a, 4)}
+    if len(pairs) >= 2 and a is not None:
+        errs = []
+        for i, (s, h) in enumerate(pairs):
+            ai = _factor(pairs[:i] + pairs[i + 1:])
+            if ai is not None:
+                errs.append(abs(ai * s - h))
+        if errs:
+            errs.sort()
+            mid = len(errs) // 2
+            med = errs[mid] if len(errs) % 2 else (errs[mid - 1] + errs[mid]) / 2
+            out["loo_error"] = {"median": round(med, 2), "mean": round(sum(errs) / len(errs), 2)}
+    return out
+
+
+def calibrate_scores(scores: Dict[str, dict], checked: Dict[str, dict]) -> None:
+    """Add ``count`` to every plot on a calibrated date (in place)."""
+    for s in scores.values():
+        c = checked.get(s["date"]) or {}
+        if c.get("calibrated") and c.get("factor") is not None:
+            s["count"] = round(c["factor"] * s["score"], 2)
 
 
 def stop_signal(history: List[dict], answers_by_date: Dict[str, int], active_dates: Iterable[str],
@@ -492,15 +535,26 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
         "loop": loop, "feature_key": key, "history": history,
         "scores": {i: s["score"] for i, s in scores.items()}})
     scores_obj = f"{LOOP_ROOT}/{_sha(loop or key)}/scores-{len(history)}.json"
-    _write_json(upload, workdir, scores_obj, {"index": "relative", "units": "objects (sum of probabilities)",
-                                              "scores": scores})
+    calibrate_scores(scores, checked)
+    calibrated = sorted(d for d, c in checked.items() if c.get("calibrated"))
+    _write_json(upload, workdir, scores_obj, {
+        "index": "relative", "units": "objects (sum of probabilities)",
+        "count": "factor x index on calibrated dates, from their held-out plots",
+        "calibrated_dates": calibrated,
+        "calibration": {d: {k: c.get(k) for k in ("factor", "plots", "rho", "loo_error")}
+                        for d, c in checked.items() if c.get("calibrated")},
+        "scores": scores})
     by_date: Dict[str, dict] = {}
     for s in scores.values():
         d = by_date.setdefault(s["date"], {"plots": 0, "score_sum": 0.0})
         d["plots"] += 1
         d["score_sum"] += s["score"]
-    for d in by_date.values():
+    for date, d in by_date.items():
         d["score_mean"] = round(d.pop("score_sum") / d["plots"], 3)
+        c = checked.get(date) or {}
+        d["calibrated"] = bool(c.get("calibrated"))
+        if d["calibrated"]:
+            d["count_mean"] = round(c["factor"] * d["score_mean"], 2)
 
     model = None
     if params.get("save_as"):
@@ -515,7 +569,9 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
             "name": name, "weights_path": model, "kind": "crop_classifier", "index": "relative",
             "proposer": index["proposer"], "proposer_floor": index["floor"], "proposer_top": index["top"],
             "feature_key": key, "loop": loop or None, "answers": n_answers, "answers_by_date": answers_by_date,
-            "checks_by_date": checked, "accepted_dates": stop["accepted_dates"],
+            "checks_by_date": checked, "calibrated_dates": calibrated,
+            "calibration": {d: checked[d]["factor"] for d in calibrated},
+            "accepted_dates": stop["accepted_dates"],
             "unchecked_dates": sorted(stop["unchecked_dates"]), "disagree_dates": sorted(stop["disagree_dates"]),
             "classes": [str(params.get("class") or "object")], "task_type": "detection",
             "thresholds": {"count_threshold": None}, "job_id": job_id or None,
@@ -525,5 +581,5 @@ def refit(params: dict, fetch: Fetch, upload: Upload, progress: Callable[[float,
             "answers_by_date": answers_by_date, "trained_on": int(len(Yt) // len(CC.TTA)),
             "plot_dates": len(scores), "by_date": by_date, "rho": history[-1]["rho"], "history": history,
             "stop": stop, "checks_by_date": checked, "unsure": unsure, "scores_path": scores_obj,
-            "weights_path": model,
+            "weights_path": model, "calibrated_dates": calibrated,
             "index": "relative"}

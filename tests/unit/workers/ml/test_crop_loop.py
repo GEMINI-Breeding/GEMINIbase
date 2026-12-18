@@ -148,7 +148,9 @@ def test_date_checks():
     scores = {"a": {"date": "d1", "score": 5.0}, "b": {"date": "d1", "score": 10.0},
               "c": {"date": "d1", "score": 20.0}, "x": {"date": "d2", "score": 9.0}}
     c = CL.date_checks(scores, {"a": 2, "b": 4, "c": 9, "x": 3, "missing": 7})
-    assert c["d1"] == {"plots": 3, "rho": 1.0, "index_per_object": 2.333}
+    assert {k: c["d1"][k] for k in ("plots", "rho", "index_per_object")} == \
+        {"plots": 3, "rho": 1.0, "index_per_object": 2.333}
+    assert c["d1"]["calibrated"] and not c["d2"]["calibrated"]
     assert c["d2"]["plots"] == 1 and c["d2"]["rho"] is None
 
 
@@ -189,3 +191,25 @@ def test_refit_never_asks_about_held_out_plots(tmp_path):
         assert all(t["image"] != held for t in r["unsure"])
         if not answers:  # cold start: every box is in the unsure band, held-out ones left out
             assert len(r["unsure"]) == 3 * len(SLOTS)
+
+
+def test_calibration_into_counts():
+    # index = 2 x count on every plot: factor 0.5, no error left
+    pairs = [(2.0, 1.0), (6.0, 3.0), (10.0, 5.0), (20.0, 10.0)]
+    c = CL.calibration(pairs, 1.0)
+    assert c["calibrated"] and c["factor"] == pytest.approx(0.5)
+    assert c["loo_error"]["median"] == pytest.approx(0.0)
+    # too few plots, or a ranking that disagrees: a factor but no counts
+    assert not CL.calibration(pairs[:2], 1.0)["calibrated"]
+    assert not CL.calibration(pairs, 0.2)["calibrated"]
+
+
+def test_calibrated_dates_get_counts():
+    scores = {f"d1/p{i}.png": {"date": "d1", "score": 2.0 * i} for i in range(1, 6)}
+    scores.update({f"d2/p{i}.png": {"date": "d2", "score": float(i)} for i in range(1, 6)})
+    checks = {"d1/p1.png": 1, "d1/p2.png": 2, "d1/p3.png": 3, "d2/p1.png": 1}
+    checked = CL.date_checks(scores, checks)
+    CL.calibrate_scores(scores, checked)
+    assert checked["d1"]["calibrated"] and not checked["d2"]["calibrated"]
+    assert scores["d1/p5.png"]["count"] == pytest.approx(5.0)
+    assert "count" not in scores["d2/p5.png"]
