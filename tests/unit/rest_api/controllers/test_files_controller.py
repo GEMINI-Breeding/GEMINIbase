@@ -645,3 +645,43 @@ def test_plot_image_walk_reads_only_plot_image_folders():
     assert [f["object_name"] for f in one] == [
         S + "Sorghum/2026-07-23/Drone/RGB/PlotImages/plot_1_accession_A.png"
     ]
+
+
+def test_ortho_walk_reads_only_sensor_folders():
+    from gemini.rest_api.controllers.files import ortho_files
+
+    P = "Processed/2026/E/Davis/Cowpea/"
+    tree = {
+        P: ["2026-06-15/", "2026-07-27/"],
+        P + "2026-06-15/": ["Drone/"],
+        P + "2026-07-27/": ["Amiga/"],
+        P + "2026-06-15/Drone/": ["RGB/"],
+        P + "2026-07-27/Amiga/": ["RGB/"],
+        P + "2026-06-15/Drone/RGB/": ["PlotImages/", "PlotFrames/"],
+        P + "2026-07-27/Amiga/RGB/": ["PlotFrames/"],
+    }
+    files = {
+        P + "2026-06-15/Drone/RGB/": [
+            "odm_orthophoto.tif", "odm_orthophoto-Pyramid.tif", "dem.tif", "odm_log.txt",
+        ],
+        P + "2026-07-27/Amiga/RGB/": ["msgs_synced.csv"],
+    }
+    asked = []
+
+    def list_folder(prefix):
+        asked.append(prefix)
+        return (
+            [prefix + c for c in tree.get(prefix, [])],
+            [
+                {"bucket_name": "g", "object_name": prefix + n, "size": 1,
+                 "last_modified": None, "etag": ""}
+                for n in files.get(prefix, [])
+            ],
+        )
+
+    names = [f["object_name"].replace(P, "") for f in ortho_files(list_folder, P)]
+    assert names == [
+        "2026-06-15/Drone/RGB/odm_orthophoto-Pyramid.tif",
+        "2026-06-15/Drone/RGB/odm_orthophoto.tif",
+    ]
+    assert not any("PlotFrames" in a or "PlotImages" in a for a in asked)

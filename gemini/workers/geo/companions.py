@@ -80,17 +80,30 @@ def pair(primary: dict[str, tuple[Optional[float], Optional[int]]],
     round to the second differently), then the closest in time. A companion is used once."""
     comp = sorted(((t, seq, n) for n, (t, seq) in companion.items() if t is not None), key=lambda x: x[0])
     times = np.array([c[0] for c in comp]) if comp else np.zeros(0)
+    by_seq: dict[int, list[tuple[float, str]]] = {}
+    for t, seq, n in comp:
+        if seq is not None:
+            by_seq.setdefault(seq, []).append((t, n))
     taken: set[str] = set()
     out: dict[str, tuple[str, float]] = {}
-    for name, (t, seq) in sorted(primary.items(), key=lambda kv: (kv[1][0] is None, kv[1][0] or 0)):
-        if t is None or not len(times):
+    ordered = sorted(((n, t, q) for n, (t, q) in primary.items() if t is not None), key=lambda x: (x[1], x[0]))
+    # Same shot (sequence number) first, for every frame: a frame whose companion is missing must
+    # not take its neighbour's, which would shift every later pair by one.
+    for name, t, seq in ordered:
+        near = [(abs(ct - t), ct, n) for ct, n in by_seq.get(seq, []) if abs(ct - t) <= max_dt_s and n not in taken]
+        if near:
+            _, ct, n = min(near)
+            taken.add(n)
+            out[name] = (n, round(ct - t, 3))
+    # Then, for what is left over, the closest in time.
+    for name, t, seq in ordered:
+        if name in out or not len(times):
             continue
         lo, hi = np.searchsorted(times, t - max_dt_s), np.searchsorted(times, t + max_dt_s, side="right")
         near = [c for c in comp[lo:hi] if c[2] not in taken]
         if not near:
             continue
-        best = min(near, key=lambda c: (seq is None or c[1] != seq, abs(c[0] - t),
-                                        abs((c[1] or 0) - (seq or 0))))
+        best = min(near, key=lambda c: (abs(c[0] - t), abs((c[1] or 0) - (seq or 0))))
         taken.add(best[2])
         out[name] = (best[2], round(best[0] - t, 3))
     return out
@@ -231,13 +244,24 @@ def refine(rgb_signal: np.ndarray, comp_signal: np.ndarray, flight: dict, search
 def flight_alignment(found: list[Alignment], k_tol: float = 0.04, shift_tol_px: float = 80.0) -> dict:
     """One alignment for the flight: the median of the pairs that agree with it.
     Returns {"k", "x0", "y0", "pairs_used", "pairs_tried", "spread_px", "score"}."""
-    found = [a for a in found if a is not None and math.isfinite(a.score)]
+    # A correlation above 1 is a rounding artefact of a window without contrast.
+    found = [a for a in found if a is not None and math.isfinite(a.score) and a.score <= 1.01]
     if not found:
         raise ValueError("no frame pair could be lined up")
     k = float(np.median([a.k for a in found]))
     x0 = float(np.median([a.x0 for a in found]))
     y0 = float(np.median([a.y0 for a in found]))
-    agree = [a for a in found if abs(a.k / k - 1) <= k_tol and math.hypot(a.x0 - x0, a.y0 - y0) <= shift_tol_px]
+
+    def near(k: float, x0: float, y0: float) -> list[Alignment]:
+        return [a for a in found if abs(a.k / k - 1) <= k_tol and math.hypot(a.x0 - x0, a.y0 - y0) <= shift_tol_px]
+
+    agree = near(k, x0, y0)
+    if len(agree) < max(2, len(found) // 3):
+        # Frames of closed canopy land anywhere and pull the median away: the largest group of
+        # pairs that agree with one another, three or more of them.
+        group = max((near(a.k, a.x0, a.y0) for a in found), key=lambda g: (len(g), sum(a.score for a in g)))
+        if len(group) >= 3:
+            agree = group
     if len(agree) < max(2, len(found) // 3):
         raise ValueError(f"the frame pairs do not agree on how the two cameras line up "
                          f"({len(agree)} of {len(found)} agree)")
@@ -272,27 +296,56 @@ def plant_fraction(plant: np.ndarray, size: tuple[int, int]) -> np.ndarray:
 
 
 def _neighbourhood(a: np.ndarray, r: int, fn) -> np.ndarray:
-    """``fn`` (np.minimum / np.maximum) over each cell's (2r+1)² neighbourhood, edges repeated."""
-    p = np.pad(a, r, mode="edge")
-    out = a.copy()
+    """``fn`` (np.minimum / np.maximum) over each cell's (2r+1)² neighbourhood, edges repeated
+    (rows, then columns: the same square, in 4r+2 passes rather than (2r+1)²)."""
+    if r <= 0:
+        return a.copy()
     H, W = a.shape
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            out = fn(out, p[r + dy:r + dy + H, r + dx:r + dx + W])
-    return out
+    p = np.pad(a, ((0, 0), (r, r)), mode="edge")
+    out = a.copy()
+    for d in range(-r, r + 1):
+        out = fn(out, p[:, r + d:r + d + W])
+    p = np.pad(out, ((r, r), (0, 0)), mode="edge")
+    res = out.copy()
+    for d in range(-r, r + 1):
+        res = fn(res, p[r + d:r + d + H, :])
+    return res
+
+
+# How far from soil a thermal cell must be to count as canopy. The thermal view lines up with
+# the RGB plant mask to within a few centimetres (it differs plot to plot), and a reading blends
+# its neighbours; a plant cell closer to soil than that reads warm. On the 2026 cowpea flights
+# (0.5 cm thermal cells) 4 cm took the canopy's dependence on plant cover away on sparse dates.
+EDGE_CM = (4.0, 2.0)
+EDGE_MIN_CELLS = 100
 
 
 def canopy_from_fraction(temp: np.ndarray, plant: np.ndarray, valid: np.ndarray, pure: float = 0.8,
-                         bare: float = 0.1, min_cells: int = 10, reach: int = 1) -> dict:
+                         bare: float = 0.1, min_cells: int = 10, reach: int = 1,
+                         gsd_cm: Optional[float] = None, edge_cm: tuple[float, ...] = EDGE_CM,
+                         edge_min_cells: int = EDGE_MIN_CELLS) -> dict:
     """A plot's canopy temperature from its thermal cells: the cells that are nearly all plant
-    — and whose neighbours are too, within ``reach`` cells, since a thermal reading blends its
-    neighbours' (lens blur, resampling); a cell next to soil reads warmer — and, for comparison,
-    the nearly bare ones. Few such cells (a sparse canopy): cells over half plant, as
-    ``plant_cells_rule`` says."""
+    — and whose neighbours are too, since a thermal reading blends its neighbours' (lens blur,
+    resampling) and the thermal view sits a few centimetres off the RGB one; a cell next to
+    soil reads warmer — and, for comparison, the nearly bare ones.
+
+    With ``gsd_cm`` (the thermal cell size) the neighbours are those within each distance of
+    ``edge_cm`` in turn, the first leaving at least ``edge_min_cells`` cells; else within
+    ``reach`` cells. Few such cells (a sparse canopy): cells over half plant. ``plant_cells_rule``
+    says which rule a plot used."""
     t = temp.astype(np.float64)
     ok = valid & np.isfinite(t) & (t > -80) & (t < 150)
-    rule = f">= {pure} with neighbours"
-    canopy = ok & (_neighbourhood(plant, reach, np.minimum) >= pure)
+    canopy = None
+    if gsd_cm and gsd_cm > 0:
+        for cm in edge_cm:
+            r = max(1, int(round(cm / gsd_cm)))
+            c = ok & (_neighbourhood(plant, r, np.minimum) >= pure)
+            if c.sum() >= edge_min_cells:
+                canopy, rule = c, f">= {pure} within {cm:g} cm"
+                break
+    if canopy is None:
+        rule = f">= {pure} with neighbours"
+        canopy = ok & (_neighbourhood(plant, reach, np.minimum) >= pure)
     if canopy.sum() < min_cells:
         canopy, rule = ok & (plant >= 0.5), ">= 0.5 (few cells all plant)"
     soil = ok & (_neighbourhood(plant, reach, np.maximum) <= bare)

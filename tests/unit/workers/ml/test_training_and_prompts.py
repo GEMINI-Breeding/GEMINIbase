@@ -95,3 +95,97 @@ def test_short_query_fits_a_16_token_window():
     assert short_query(long, lambda t: len(t.split()) <= 9) == "a single small white or pale purple cowpea flower"
     assert len(short_query(long, lambda t: len(t.split()) <= 4).split()) == 4
     assert fits(short_query(long, fits))
+
+
+def _dated_coco(tmp_path: Path, dates):
+    src = tmp_path / "store"
+    src.mkdir(exist_ok=True)
+    images, annotations = [], []
+    for i, d in enumerate(dates):
+        Image.new("RGB", (800, 400), (40, 120, 40)).save(src / f"plot_{i}.png")
+        images.append({"id": i + 1, "file_name": f"Processed/2026/E/S/C/{d}/Drone/RGB/PlotImages/plot_{i}.png",
+                       "width": 800, "height": 400})
+        annotations.append({"id": i + 1, "image_id": i + 1, "category_id": 1, "bbox": [100, 100, 40, 30],
+                            "segmentation": [], "source": "pseudo" if i % 2 else "hand"})
+    coco = {"images": images, "annotations": annotations, "categories": [{"id": 1, "name": "flower"}]}
+    return coco, (lambda p, dest: Image.open(src / Path(p).name).save(dest))
+
+
+def test_held_out_dates_validate_only_on_those_dates(tmp_path: Path):
+    dates = ["2026-08-24"] * 3 + ["2026-08-31"] * 2 + ["2026-09-01"] * 2
+    coco, fetch = _dated_coco(tmp_path, dates)
+    _, counts = training.build_dataset(coco, fetch, tmp_path / "ds", "detect", imgsz=640,
+                                       val_dates=["2026-08-31", "2026-09-01"])
+    assert counts["images_val"] == 4 and counts["images_train"] == 3
+    assert set(counts["val_yaml_by_date"]) == {"2026-08-31", "2026-09-01"}
+    assert counts["images_by_date"] == {"2026-08-24": 3, "2026-08-31": 2, "2026-09-01": 2}
+    assert counts["objects_by_source"] == {"hand": 4, "pseudo": 3}
+
+
+def test_light_copies_are_training_only_with_the_same_labels(tmp_path: Path):
+    coco, fetch = _dated_coco(tmp_path, ["2026-08-24"] * 6)
+    root = tmp_path / "ds"
+    _, counts = training.build_dataset(coco, fetch, root, "detect", imgsz=640, light_robust=2)
+    assert counts["light_copies"] == 2 * counts["tiles_train"]
+    copies = sorted((root / "labels" / "train").glob("*_l*.txt"))
+    assert copies and all(c.read_text() == (c.parent / (c.stem.split("_l")[0] + ".txt")).read_text() for c in copies)
+    assert not list((root / "images" / "val").glob("*_l*.jpg"))
+
+
+def test_light_variant_keeps_the_size_and_changes_the_light():
+    import random
+    tile = Image.new("RGB", (64, 48), (90, 140, 70))
+    out = training.light_variant(tile, random.Random(1))
+    assert out.size == tile.size and out.tobytes() != tile.tobytes()
+
+
+def test_a_held_out_date_without_labels_is_an_error(tmp_path: Path):
+    import pytest
+    coco, fetch = _dated_coco(tmp_path, ["2026-08-24"] * 3)
+    with pytest.raises(ValueError, match="held-out"):
+        training.build_dataset(coco, fetch, tmp_path / "ds", "detect", val_dates=["2026-09-01"])
+
+
+def test_uncertain_objects_are_painted_over_not_labelled(tmp_path: Path):
+    src = tmp_path / "store"
+    src.mkdir()
+    pic = Image.new("RGB", (600, 400), (40, 120, 40))
+    pic.paste((250, 250, 250), (300, 100, 330, 130))           # the uncertain object
+    pic.save(src / "a.png")
+    coco = {"images": [{"id": 1, "file_name": "a.png", "width": 600, "height": 400}],
+            "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": [100, 100, 30, 30]},
+                            {"id": 2, "image_id": 1, "category_id": 1, "bbox": [300, 100, 30, 30], "ignore": True}],
+            "categories": [{"id": 1, "name": "flower"}]}
+    _, counts = training.build_dataset(coco, lambda p, d: Image.open(src / p).save(d), tmp_path / "ds", "detect")
+    assert counts["objects"] == 1 and counts["objects_masked"] == 1
+    lines = (tmp_path / "ds" / "labels" / "train" / "0_0.txt").read_text().splitlines()
+    assert len(lines) == 1
+    tile = Image.open(tmp_path / "ds" / "images" / "train" / "0_0.jpg")
+    assert max(tile.getpixel((315, 115))) < 200                 # painted over
+
+
+def test_default_augmentation_with_overrides_held_to_range():
+    a = training.augmentation({})
+    assert a["flipud"] == 0.5 and a["degrees"] == 10.0 and "hsv_v" not in a
+    b = training.augmentation({"light_robust": 2, "augment": {"degrees": 500, "mixup": 0, "bogus": 3}})
+    assert b["hsv_v"] == 0.6 and b["degrees"] == 180 and b["mixup"] == 0 and "bogus" not in b
+
+
+def test_thresholds_from_labels():
+    # Two labeled objects; detections: two true ones (0.9, 0.6), a false one (0.4), a weak true duplicate.
+    gt = [(0, (0, 0, 10, 10)), (0, (20, 20, 30, 30))]
+    det = [(0, (0, 0, 10, 10), 0.9), (0, (20, 20, 30, 30), 0.6), (0, (50, 50, 60, 60), 0.4),
+           (0, (1, 1, 10, 10), 0.3)]
+    t = training.sweep_thresholds([(gt, det)])
+    assert 0.4 < t["f1_threshold"] <= 0.6 and t["f1"] == 1.0
+    assert t["count_detections"] == 2 and 0.4 < t["count_threshold"] <= 0.6
+    assert t["labeled_objects"] == 2 and t["curve"][0]["t"] == 0.05
+    assert training.sweep_thresholds([([], det)]) is None
+
+
+def test_counts_use_the_threshold_but_keep_lower_predictions():
+    from gemini.workers.ml import worker
+    p = {"confidence_threshold": 0.4}
+    preds = [{"confidence": 0.9}, {"confidence": 0.2}]
+    assert worker.prediction_floor(p) == 0.05 and len(worker.counted(preds, p, "detection")) == 1
+    assert worker.prediction_floor({"confidence_threshold": 0.02}) == 0.02

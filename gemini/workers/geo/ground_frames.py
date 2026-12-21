@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 THUMB = 256            # registration size (px, longer side)
 MIN_PEAK = 8.0         # peak-to-sidelobe ratio below this: no reliable overlap
 NEW_TILE = 0.98        # a new tile once this share of a frame has passed
+FILL_WINDOW = 3        # registered pairs on either side that stand in for one that failed
 
 
 def _gray(img) -> np.ndarray:
@@ -82,19 +83,30 @@ def frame_step(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
 
 def travel_steps(thumbs: Sequence[np.ndarray]) -> tuple[list[float], int]:
     """Per consecutive pair, how much of a frame passed along the direction
-    of travel; and how many pairs could not be registered (counted as a
-    whole frame: no overlap assumed, so nothing is counted twice)."""
+    of travel; and how many pairs could not be registered.
+
+    A pair that cannot be registered (a blurred or washed-out frame) takes
+    the median step of the registered pairs around it (FILL_WINDOW on each
+    side): a rover or a walker moves at a nearly steady speed, so its
+    neighbors say how far it went (a constant-velocity prediction). Counting
+    it as a whole frame instead would start a new tile while the view still
+    overlaps the last one, and objects there would be counted twice. With
+    fewer than two registered neighbors (sparse photos that share nothing),
+    a whole frame is assumed: no overlap, so nothing is counted twice."""
     raw = [frame_step(thumbs[i], thumbs[i + 1]) for i in range(len(thumbs) - 1)]
     ok = [(dx, dy) for dx, dy, pk in raw if pk >= MIN_PEAK]
     # The direction of travel: the axis that moved most over the stretch.
     along_x = sum(abs(dx) for dx, _ in ok) >= sum(abs(dy) for _, dy in ok)
+    measured = [min(1.0, abs(dx if along_x else dy)) if pk >= MIN_PEAK else None for dx, dy, pk in raw]
     steps, bad = [], 0
-    for dx, dy, pk in raw:
-        if pk < MIN_PEAK:
-            steps.append(1.0)
-            bad += 1
-        else:
-            steps.append(min(1.0, abs(dx if along_x else dy)))
+    for i, m in enumerate(measured):
+        if m is not None:
+            steps.append(m)
+            continue
+        bad += 1
+        near = [v for j, v in enumerate(measured[max(0, i - FILL_WINDOW): i + FILL_WINDOW + 1], start=max(0, i - FILL_WINDOW))
+                if j != i and v is not None]
+        steps.append(float(np.median(near)) if len(near) >= 2 else 1.0)
     return steps, bad
 
 

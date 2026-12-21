@@ -81,6 +81,13 @@ def _resolve_model_spec(client, parameters: dict):
     spec.validate()  # fail on bad config before downloading anything
     if spec.source == "local_weights":
         spec.weights_path = _download_weights(client, spec.weights_path)
+        from gemini.workers.ml import crop_classifier
+
+        bundle = crop_classifier.load_bundle(spec.weights_path)
+        if bundle is not None:
+            # A crop classifier: its detector proposes, it sorts (crop_classifier.py).
+            spec.crop_bundle = bundle
+            spec.proposer_local = _download_weights(client, bundle["proposer"])
     elif spec.is_sam3:
         spec.weights_path = _sam3_weights(client, spec.api_key)
     return spec
@@ -109,14 +116,43 @@ def _predict(spec, image_path: str, parameters: dict) -> list:
         return run_classification_on_image(
             image_path, spec, top_k=int(parameters.get("top_k", 5))
         )
+    bundle = getattr(spec, "crop_bundle", None)
+    if bundle is not None:
+        from gemini.workers.ml import crop_classifier
+
+        return crop_classifier.predict(bundle, spec.proposer_local, image_path, prediction_floor(parameters))
     return run_inference_on_image(
         image_path=image_path,
-        confidence_threshold=float(parameters.get("confidence_threshold", 0.1)),
+        # Saved down to a low floor, counted at the job's threshold: a recount
+        # at another threshold (or one chosen from labels later) then needs no
+        # new run.
+        confidence_threshold=prediction_floor(parameters),
         iou_threshold=float(parameters.get("iou_threshold", 0.5)),
         crop_size=int(parameters.get("crop_size", 640)),
         overlap=int(parameters.get("overlap", 32)),
         spec=spec,
     )
+
+
+PREDICTION_FLOOR = 0.05
+
+
+def count_threshold(parameters: dict) -> float:
+    """The confidence a detection needs to be counted."""
+    return float(parameters.get("confidence_threshold", 0.1))
+
+
+def prediction_floor(parameters: dict) -> float:
+    """The lowest confidence kept in the saved predictions."""
+    return min(count_threshold(parameters), float(parameters.get("prediction_floor", PREDICTION_FLOOR)))
+
+
+def counted(predictions: list, parameters: dict, task_type: str) -> list:
+    """The predictions that count (a classification's labels all do)."""
+    if task_type == "classification":
+        return predictions
+    t = count_threshold(parameters)
+    return [p for p in predictions if float(p.get("confidence") or 0) >= t]
 
 
 def _class_counts(predictions: list, task_type: str) -> dict:
@@ -267,10 +303,11 @@ class MlWorker(BaseWorker):
                 job_id, 20, {"stage": "inference", "model_id": spec.display_id}
             )
             predictions = _predict(spec, local_image, parameters)
-            counts_by_class = _class_counts(predictions, spec.task_type)
+            kept = counted(predictions, parameters, spec.task_type)
+            counts_by_class = _class_counts(kept, spec.task_type)
 
             result: dict = {
-                "total_detections": len(predictions),
+                "total_detections": len(kept),
                 "counts_by_class": counts_by_class,
                 "model_id": spec.display_id,
                 "source": spec.source,
@@ -297,6 +334,8 @@ class MlWorker(BaseWorker):
     def _train_model_job(self, job_id: str, parameters: dict) -> dict:
         from gemini.workers.ml import prompted, training
 
+        if parameters.get("kind") in ("crop_features", "crop_refit"):
+            return self._crop_loop_job(job_id, parameters)
         if not parameters.get("coco_path"):
             raise ValueError("TRAIN_MODEL needs coco_path: the labelled set as COCO JSON in storage.")
         client = _get_minio_client()
@@ -312,12 +351,56 @@ class MlWorker(BaseWorker):
 
         workdir = Path(tempfile.mkdtemp(prefix="gemi-train-"))
         try:
+            if self._is_crop_classifier_job(client, parameters):
+                from gemini.workers.ml import crop_classifier
+
+                return crop_classifier.train(parameters, fetch, upload, progress, workdir, job_id=job_id)
             return training.train(parameters, fetch, upload, progress, workdir,
                                   base_weights=prompted.ensure_weights, job_id=job_id)
         finally:
             import shutil
 
             shutil.rmtree(workdir, ignore_errors=True)
+
+    def _crop_loop_job(self, job_id: str, parameters: dict) -> dict:
+        """Cache a detector's proposals and features, or refit a crop
+        classifier on answers from the cache (crop_loop.py)."""
+        from gemini.workers.ml import crop_loop
+
+        client = _get_minio_client()
+
+        def fetch(object_path: str, dest: str) -> None:
+            client.fget_object(STORAGE_BUCKET, object_path, dest)
+
+        def upload(local: str, object_path: str) -> None:
+            client.fput_object(STORAGE_BUCKET, object_path, local)
+
+        def progress(pct: float, detail: dict) -> None:
+            self.report_progress(job_id, round(pct, 1), detail)
+
+        workdir = Path(tempfile.mkdtemp(prefix="gemi-croploop-"))
+        try:
+            if parameters["kind"] == "crop_features":
+                return crop_loop.prepare(parameters, fetch, upload, progress, workdir)
+            return crop_loop.refit(parameters, fetch, upload, progress, workdir, job_id=job_id)
+        finally:
+            import shutil
+
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    @staticmethod
+    def _is_crop_classifier_job(client, parameters: dict) -> bool:
+        """A crop classifier is trained when asked for, or as a new version of one."""
+        if parameters.get("kind") == "crop_classifier":
+            return True
+        if parameters.get("kind") or not parameters.get("base_weights_path"):
+            return False
+        from gemini.workers.ml import crop_classifier
+
+        try:
+            return crop_classifier.is_bundle(_download_weights(client, parameters["base_weights_path"]))
+        except Exception:  # noqa: BLE001 — a missing file fails later with the trainer's own message
+            return False
 
     def _describe(self, job_id: str, client, image_path: str, p: dict, progress) -> dict:
         """Labelling: every object matching a description on one image, as
@@ -379,16 +462,38 @@ class MlWorker(BaseWorker):
         spec = _resolve_model_spec(client, parameters)
         model_id = spec.display_id
         count_label = parameters.get("count_label") or model_id
+        # A subset's counts are their own dataset ("<label> · <subset>"), so
+        # running the same model on another subset of the flight does not
+        # replace them; the trait names stay the model's.
+        subset_label = str(parameters.get("subset_label") or "").strip()
+        dataset_label = f"{count_label} · {subset_label}" if subset_label else count_label
         self.report_progress(job_id, 2, {"stage": "listing", "prefix": images_prefix})
 
+        # Scoring a model on a labeled test set: the set's images, named one
+        # by one (they may sit in several dates' folders), each its own
+        # entry in the predictions file, and no counts written to Analyze.
+        # Or some of one flight's plots (``image_subset``: a treatment, a
+        # sample to validate): keyed by plot like a whole run, and counted
+        # into Analyze when the boundaries come along.
+        listed = parameters.get("image_names")
+        named = isinstance(listed, list) and bool(listed)
+        subset = named and bool(parameters.get("image_subset"))
+        every_image = named and not subset
         image_names: list[str] = []
-        for obj in client.list_objects(
-            STORAGE_BUCKET, prefix=images_prefix, recursive=True
-        ):
-            name = obj.object_name or ""
-            if re.search(r"\.(png|jpe?g)$", name, re.IGNORECASE):
-                image_names.append(name)
-        image_names.sort()
+        if named:
+            image_names = sorted(
+                {str(n) for n in listed if re.search(r"\.(png|jpe?g)$", str(n), re.IGNORECASE)}
+            )
+            if every_image:
+                boundaries = None
+        else:
+            for obj in client.list_objects(
+                STORAGE_BUCKET, prefix=images_prefix, recursive=True
+            ):
+                name = obj.object_name or ""
+                if re.search(r"\.(png|jpe?g)$", name, re.IGNORECASE):
+                    image_names.append(name)
+            image_names.sort()
 
         if not image_names:
             return {
@@ -431,7 +536,7 @@ class MlWorker(BaseWorker):
                     },
                 )
 
-                key = _plot_key(object_name)
+                key = object_name if every_image else _plot_key(object_name)
                 # Several images of one plot (the raw frames' crops, best
                 # frame first in name order): the first that infers counts —
                 # unless they are tiles of a ground track, which add up.
@@ -456,15 +561,16 @@ class MlWorker(BaseWorker):
                     if os.path.exists(local_image):
                         os.remove(local_image)
 
-                per_class = _class_counts(predictions, spec.task_type)
+                kept = counted(predictions, parameters, spec.task_type)
+                per_class = _class_counts(kept, spec.task_type)
                 for cls, n in per_class.items():
                     counts_by_class[cls] = counts_by_class.get(cls, 0) + n
 
-                total_detections += len(predictions)
+                total_detections += len(kept)
                 if key in by_plot:
                     # Another tile of the same plot: add its detections.
                     hit = by_plot[key]
-                    hit["count"] += len(predictions)
+                    hit["count"] += len(kept)
                     for cls, n in per_class.items():
                         hit["counts_by_class"][cls] = hit["counts_by_class"].get(cls, 0) + n
                     hit["predictions"].extend({**pr, "image": object_name} for pr in predictions)
@@ -472,7 +578,7 @@ class MlWorker(BaseWorker):
                     continue
                 by_plot[key] = {
                     "object_name": object_name,
-                    "count": len(predictions),
+                    "count": len(kept),
                     "counts_by_class": dict(per_class),
                     "predictions": [{**pr, "image": object_name} for pr in predictions]
                     if sum_per_plot else predictions,
@@ -528,6 +634,7 @@ class MlWorker(BaseWorker):
                         label=count_label,
                         output_path=output_predictions_path,
                         run_id=job_id,
+                        dataset_label=dataset_label,
                     )
                 else:
                     result["ingested"] = self._ingest_detection_counts(
@@ -537,9 +644,10 @@ class MlWorker(BaseWorker):
                         label=count_label,
                         output_path=output_predictions_path,
                         run_id=job_id,
+                        dataset_label=dataset_label,
                     )
                 result["dataset_name"] = _run_dataset_name(
-                    "LOCATE_PLANTS", output_predictions_path, job_id, count_label
+                    "LOCATE_PLANTS", output_predictions_path, job_id, dataset_label
                 )
 
             if output_predictions_path:
@@ -640,6 +748,7 @@ class MlWorker(BaseWorker):
         label: str,
         output_path: str,
         run_id: Optional[str] = None,
+        dataset_label: Optional[str] = None,
     ) -> dict:
         """Write per-plot detection counts into trait_records.
 
@@ -693,7 +802,7 @@ class MlWorker(BaseWorker):
             + [(col, "count") for col in class_cols.values()],
             source="LOCATE_PLANTS",
             run_id=run_id,
-            label=label,
+            label=dataset_label or label,
         )
 
     def _ingest_class_scores(
@@ -705,6 +814,7 @@ class MlWorker(BaseWorker):
         label: str,
         output_path: str,
         run_id: Optional[str] = None,
+        dataset_label: Optional[str] = None,
     ) -> dict:
         """Write per-plot classification scores into trait_records.
 
@@ -744,7 +854,7 @@ class MlWorker(BaseWorker):
             trait_columns=[(col, "score") for col in class_cols.values()],
             source="LOCATE_PLANTS",
             run_id=run_id,
-            label=label,
+            label=dataset_label or label,
         )
 
     # ------------------------------------------------------------------
@@ -762,6 +872,10 @@ class MlWorker(BaseWorker):
             thermal_path: MinIO path to a thermal orthomosaic in °C
                 (optional; canopy temperature skipped if absent)
             exg_threshold: float, default 0.1
+            height_percentile: int 1-99, default 95 (stored as
+                Height_<N>p_meters)
+            temp_stat: "mean" (default), "median" or a percentile such
+                as "25p" (stored as Temp_veg_avg_C / _median_C / _25p_C)
             output_traits_geojson_path: MinIO path to write the traits
                 GeoJSON (required)
         """
@@ -772,6 +886,17 @@ class MlWorker(BaseWorker):
         dem_path = parameters.get("dem_path")
         thermal_path = parameters.get("thermal_path")
         exg_threshold = float(parameters.get("exg_threshold", 0.1))
+        from gemini.workers.ml.trait_extraction import (
+            check_percentile,
+            height_trait_name,
+            parse_temp_stat,
+            temp_trait_name,
+        )
+
+        height_percentile = check_percentile(parameters.get("height_percentile") or 95)
+        temp_stat = parse_temp_stat(parameters.get("temp_stat"))
+        h_name = height_trait_name(height_percentile)
+        t_name = temp_trait_name(temp_stat)
         output_path = parameters["output_traits_geojson_path"]
 
         client = _get_minio_client()
@@ -804,6 +929,8 @@ class MlWorker(BaseWorker):
                 dem_path=local_dem,
                 exg_threshold=exg_threshold,
                 thermal_path=local_thermal,
+                height_percentile=height_percentile,
+                temp_stat=temp_stat,
             )
 
             if self.is_cancelled(job_id):
@@ -831,14 +958,19 @@ class MlWorker(BaseWorker):
                 geojson=geojson_dict,
                 run_id=job_id,
                 label=parameters.get("dataset_label"),
+                trait_columns=(
+                    ("Vegetation_Fraction", ""),
+                    (h_name, "m"),
+                    (t_name, "°C"),
+                ),
             )
 
             return {
                 "output_traits_geojson_path": output_path,
                 "plot_count": len(records),
                 "traits": ["Vegetation_Fraction"]
-                + (["Height_95p_meters"] if dem_path else [])
-                + (["Temp_veg_avg_C"] if thermal_path else []),
+                + ([h_name] if dem_path else [])
+                + ([t_name] if thermal_path else []),
                 "ingested_counts": ingested_counts,
                 "dataset_name": _run_dataset_name(
                     "EXTRACT_TRAITS", output_path, job_id

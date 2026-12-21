@@ -201,7 +201,7 @@ class StitchWorker(BaseWorker):
 
     def _run_stitch_job(self, job_id: str, p: dict) -> dict:
         from gemini.workers.amiga.headings import add_direction_columns
-        from gemini.workers.stitch import georef
+        from gemini.workers.stitch import georef, pin
 
         images_prefix = p["images_prefix"].rstrip("/") + "/"
         output_prefix = p["output_prefix"].rstrip("/") + "/"
@@ -328,7 +328,21 @@ class StitchWorker(BaseWorker):
                         info["boundary"] = plot["boundary"]
 
                     tif = outer / f"georeferenced_plot_{pid}_utm.tif"
-                    if georef.georeference_plot(found[0], rows, tif, band=band):
+                    pinned = None
+                    if lanes == 1 and {"lat", "lon"} <= set(rows.columns):
+                        # Tie the mosaic to its own frames' GPS (pin.py); the
+                        # GPS-line georeference below stays as the fallback.
+                        first = rows.assign(_f=names.loc[rows.index]).drop_duplicates("_f")
+                        ties = [(img_dir / f, float(la), float(lo))
+                                for f, la, lo in zip(first["_f"], first["lat"], first["lon"])
+                                if f and (img_dir / f).exists()]
+                        try:
+                            pinned = pin.pin_plot(found[0], ties, tif)
+                        except Exception as exc:  # never lose a plot over this step
+                            logger.warning("Plot %s: frame-tie georeference failed: %s", pid, exc)
+                    if pinned:
+                        info.update(pinned)
+                    if pinned or georef.georeference_plot(found[0], rows, tif, band=band):
                         client.fput_object(STORAGE_BUCKET, output_prefix + tif.name, str(tif),
                                            content_type="image/tiff")
                         utm_tifs.append(tif)
@@ -460,9 +474,9 @@ class StitchWorker(BaseWorker):
             raise ValueError("The plot boundary version has no plot polygons.")
 
         client = _get_minio_client()
+        listed = [o.object_name for o in client.list_objects(STORAGE_BUCKET, stitch_prefix)]
         tifs = sorted(
-            o.object_name for o in client.list_objects(STORAGE_BUCKET, stitch_prefix)
-            if re.fullmatch(r".*/georeferenced_plot_(.+)_utm\.tif", o.object_name)
+            n for n in listed if re.fullmatch(r".*/georeferenced_plot_(.+)_utm\.tif", n)
         )
         if not tifs:
             raise ValueError(
@@ -486,6 +500,12 @@ class StitchWorker(BaseWorker):
 
             footprints, centres = gps_fix.apply(footprints, p["corrections"])
         matches = associate.match(centres, polygons)
+        # A plot with a placement but no mosaic (a stitch that failed after
+        # georeferencing) has no image to file: left unmatched.
+        mosaics = {pid: associate.plot_mosaic(listed, pid) for pid in centres}
+        no_image = sorted(pid for pid, m in mosaics.items() if m is None)
+        for pid in no_image:
+            matches[pid] = None
         # Plots marked from drone boundaries name their plot: that polygon,
         # if this boundary version has it, wherever the GPS put the mosaic.
         marked = associate.marked_plots(self._read_manifest(client, stitch_prefix))
@@ -513,6 +533,8 @@ class StitchWorker(BaseWorker):
             props = matches[pid]
             row = {"stitched_plot": pid, "matched": props is not None,
                    "centre": list(centres[pid])}
+            if pid in no_image:
+                row["no_image"] = True
             if props is not None:
                 image = associate.plot_image_name(props, pid)
                 if image in used_images:
@@ -524,8 +546,7 @@ class StitchWorker(BaseWorker):
                 used_images.setdefault(image, pid)
                 client.copy_object(
                     STORAGE_BUCKET, images_prefix + image,
-                    CopySource(STORAGE_BUCKET,
-                               f"{stitch_prefix}full_res_mosaic_temp_plot_{pid}.png"),
+                    CopySource(STORAGE_BUCKET, mosaics[pid]),
                 )
                 row.update(plot=associate.plot_label(props, pid),
                            accession=associate.accession_of(props),

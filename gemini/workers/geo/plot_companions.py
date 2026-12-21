@@ -48,6 +48,7 @@ from . import frames as F
 logger = logging.getLogger(__name__)
 
 IMAGE_EXT = (".jpg", ".jpeg", ".tif", ".tiff", ".png")
+MORE_PAIRS = 40              # … and as many more when those do not agree
 PAIRS_TO_LINE_UP = 10        # frame pairs the flight's alignment is measured on
 COMPOSITE_FRAMES = 6         # frames a plot's view is pieced together from (this camera sees less ground)
 MAX_LEVEL_C = 3.0            # a filling frame further off than this (°C) is left out, not levelled
@@ -196,16 +197,30 @@ def _one_sensor(client, bucket, other, files, by_name, primary, raw, plots, out_
 
     # The flight's alignment, measured on frames over the plots (spread through the flight).
     used = sorted({c.shot.filename for pl in plots for c in pl.get("candidates", []) if c.shot.filename in pairs})
-    sample = (used or sorted(pairs))[:: max(1, len(used or pairs) // PAIRS_TO_LINE_UP)][:PAIRS_TO_LINE_UP]
+    names = used or sorted(pairs)
+    sample = names[:: max(1, len(names) // PAIRS_TO_LINE_UP)][:PAIRS_TO_LINE_UP]
     found, is_temp, size = [], None, None
-    for i, name in enumerate(sample):
-        step(0.05 + 0.25 * i / max(1, len(sample)), {"stage": "lining_up", "pairs_done": i, "pairs_total": len(sample)})
+
+    def line_up(name: str, i: int, of: int) -> None:
+        nonlocal is_temp, size
+        step(0.05 + 0.25 * i / max(1, of), {"stage": "lining_up", "pairs_done": i, "pairs_total": of})
         comp = _load(client, bucket, files[pairs[name][0]], tmp)
         rgb = rgb_loader(name)
         is_temp = _is_temperature(comp) if is_temp is None else is_temp
         size = comp.shape[1], comp.shape[0]
         found.append(C.register(C.greenness(rgb), _signal(comp)))
-    align = C.flight_alignment(found)
+
+    for i, name in enumerate(sample):
+        line_up(name, i, len(sample))
+    try:
+        align = C.flight_alignment(found)
+    except ValueError:
+        # Too many of those were frames of closed canopy, with nothing to line up on: look at more.
+        done = set(sample)
+        more = [n for n in names[:: max(1, len(names) // MORE_PAIRS)] if n not in done][:MORE_PAIRS]
+        for i, name in enumerate(more):
+            line_up(name, i, len(more))
+        align = C.flight_alignment(found)
     section["alignment"] = {**align, "rgb_px_per_px": align["k"]}
     section["values"] = "temperature (°C)" if is_temp else "image (no temperatures)"
 
@@ -331,7 +346,7 @@ def _one_sensor(client, bucket, other, files, by_name, primary, raw, plots, out_
             _put_tif(client, bucket, entry["straightened"], np.where(seen, values, np.nan))
             if is_temp and pl.get("_plant") is not None:
                 frac = C.plant_fraction(pl["_plant"], (w, h))
-                entry["canopy"] = C.canopy_from_fraction(values, frac, seen & in_plot)
+                entry["canopy"] = C.canopy_from_fraction(values, frac, seen & in_plot, gsd_cm=gsd * 100)
         flats.append((entry, values, seen))
 
     # Colour every preview on one scale, so plots compare by eye.

@@ -1306,7 +1306,9 @@ class GwasSubmitInput(RESTAPIBase):
     supplied with a non-mvlmm model; emits one mvLMM job otherwise."""
     study_id: ID
     experiment_id: ID
-    dataset_id: ID
+    # None: every trait record of the experiment (any dataset: imported
+    # tables, pipeline traits, agent traits).
+    dataset_id: Optional[ID] = None
     trait_id: Optional[ID] = None
     trait_ids: Optional[List[ID]] = None
     season_id: Optional[ID] = None

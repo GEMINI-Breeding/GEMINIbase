@@ -10,8 +10,10 @@ per-plot trait columns) out through MinIO.
 Produced traits:
     - Vegetation_Fraction (0..1): fraction of plot pixels above ExG threshold
     - Height_95p_meters (optional): 95th percentile canopy height from DEM
+      (another percentile is stored as Height_<N>p_meters)
     - Temp_veg_avg_C (optional): mean canopy temperature from a thermal
-      orthomosaic, over the plot's vegetation pixels
+      orthomosaic, over the plot's vegetation pixels (a median or a
+      percentile is stored as Temp_veg_median_C / Temp_veg_<N>p_C)
 """
 from __future__ import annotations
 
@@ -21,6 +23,38 @@ from typing import Any, List, Optional, Tuple
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+
+def height_trait_name(percentile: int = 95) -> str:
+    return f"Height_{int(percentile)}p_meters"
+
+
+def parse_temp_stat(stat: Optional[str]) -> str:
+    """Normalize a canopy temperature statistic: mean | median | <N>p."""
+    s = str(stat or "mean").strip().lower().replace(" ", "")
+    if s in ("mean", "avg", "average"):
+        return "mean"
+    if s == "median":
+        return "median"
+    digits = s.rstrip("p").removesuffix("th").removesuffix("percentile")
+    digits = digits.rstrip("p").rstrip("th")
+    if digits.isdigit() and 1 <= int(digits) <= 99:
+        return f"{int(digits)}p"
+    raise ValueError(
+        f"temperature statistic {stat!r}: use mean, median or a percentile such as 25p"
+    )
+
+
+def temp_trait_name(stat: str = "mean") -> str:
+    s = parse_temp_stat(stat)
+    return f"Temp_veg_{'avg' if s == 'mean' else s}_C"
+
+
+def check_percentile(p: Any) -> int:
+    v = int(p)
+    if not 1 <= v <= 99:
+        raise ValueError(f"height percentile {p!r}: use a whole number from 1 to 99")
+    return v
 
 
 def compute_exg_mask(rgb_arr: np.ndarray, threshold: float = 0.1) -> np.ndarray:
@@ -46,12 +80,13 @@ def compute_exg_mask(rgb_arr: np.ndarray, threshold: float = 0.1) -> np.ndarray:
 def estimate_height_from_dem(
     dem_data: np.ndarray,
     vegetation_mask: np.ndarray,
+    percentile: float = 95,
 ) -> Optional[float]:
     """Estimate canopy height (metres) from a DEM crop + vegetation mask.
 
     Ground level = median of bare-soil (non-vegetation) pixels, falling
     back to the 5th percentile of all valid pixels when the canopy is
-    dense. Canopy top = 95th percentile of vegetation pixels. Returns
+    dense. Canopy top = ``percentile`` (default 95th) of vegetation pixels. Returns
     ``None`` when the DEM has no valid data.
     """
     import cv2
@@ -78,7 +113,7 @@ def estimate_height_from_dem(
     canopy_pixels = dem_data[(mask > 0) & valid_mask]
     if len(canopy_pixels) == 0:
         return None
-    canopy_top = float(np.percentile(canopy_pixels, 95))
+    canopy_top = float(np.percentile(canopy_pixels, percentile))
     height = canopy_top - ground
     return round(height, 4) if height > 0 else 0.0
 
@@ -87,8 +122,11 @@ def estimate_canopy_temperature(
     thermal_data: np.ndarray,
     vegetation_mask: np.ndarray,
     nodata: Optional[float] = None,
+    stat: str = "mean",
 ) -> Optional[float]:
-    """Mean temperature (°C) of the vegetation pixels in a thermal crop.
+    """Temperature (°C) of the vegetation pixels in a thermal crop: their
+    mean (default), median, or a percentile (``"25p"``; a low one leaves
+    out warm soil at the plant edges).
 
     The RGB vegetation mask is resized onto the thermal grid (thermal
     orthos are much coarser). Non-finite and ``nodata`` pixels are
@@ -112,7 +150,14 @@ def estimate_canopy_temperature(
     temps = data[(mask > 0) & valid]
     if temps.size == 0:
         return None
-    return round(float(np.mean(temps)), 2)
+    s = parse_temp_stat(stat)
+    if s == "mean":
+        v = np.mean(temps)
+    elif s == "median":
+        v = np.median(temps)
+    else:
+        v = np.percentile(temps, int(s[:-1]))
+    return round(float(v), 2)
 
 
 def extract_traits_from_ortho(
@@ -121,13 +166,19 @@ def extract_traits_from_ortho(
     dem_path: Optional[str] = None,
     exg_threshold: float = 0.1,
     thermal_path: Optional[str] = None,
+    height_percentile: int = 95,
+    temp_stat: str = "mean",
 ) -> Tuple[List[dict], Any]:
     """Compute per-plot traits and return ``(records, geojson_dict)``.
 
     ``records`` is a list of ``{plot_index, Vegetation_Fraction,
     Height_95p_meters}`` dicts; ``geojson_dict`` is the boundary GeoJSON
-    mutated to include those properties per feature.
+    mutated to include those properties per feature. The height and
+    temperature columns are named for the chosen statistic
+    (``height_trait_name``, ``temp_trait_name``).
     """
+    h_name = height_trait_name(check_percentile(height_percentile))
+    t_name = temp_trait_name(temp_stat)
     import geopandas as gpd
     import rasterio
     from rasterio.windows import from_bounds as _from_bounds
@@ -182,7 +233,9 @@ def extract_traits_from_ortho(
                     dem_data = dem_src.read(
                         1, window=dem_window, boundless=True, fill_value=0
                     )
-                    height_m = estimate_height_from_dem(dem_data, mask)
+                    height_m = estimate_height_from_dem(
+                        dem_data, mask, percentile=check_percentile(height_percentile)
+                    )
 
                 temp_c: Optional[float] = None
                 if th_src is not None and gdf_th is not None:
@@ -194,14 +247,14 @@ def extract_traits_from_ortho(
                         1, window=th_window, boundless=True, fill_value=np.nan
                     )
                     temp_c = estimate_canopy_temperature(
-                        th_data, mask, nodata=th_src.nodata
+                        th_data, mask, nodata=th_src.nodata, stat=temp_stat
                     )
 
                 record = {
                     "plot_index": i,
                     "Vegetation_Fraction": vf,
-                    "Height_95p_meters": height_m,
-                    "Temp_veg_avg_C": temp_c,
+                    h_name: height_m,
+                    t_name: temp_c,
                 }
                 records.append(record)
         finally:
@@ -214,17 +267,15 @@ def extract_traits_from_ortho(
     # don't have to reason about raster vs. WGS84 CRS.
     gdf_out = gdf.copy()
     gdf_out["Vegetation_Fraction"] = None
-    gdf_out["Height_95p_meters"] = None
-    gdf_out["Temp_veg_avg_C"] = None
+    gdf_out[h_name] = None
+    gdf_out[t_name] = None
     for rec in records:
         idx = rec["plot_index"]
         gdf_out.at[gdf_out.index[idx], "Vegetation_Fraction"] = rec[
             "Vegetation_Fraction"
         ]
-        gdf_out.at[gdf_out.index[idx], "Height_95p_meters"] = rec[
-            "Height_95p_meters"
-        ]
-        gdf_out.at[gdf_out.index[idx], "Temp_veg_avg_C"] = rec["Temp_veg_avg_C"]
+        gdf_out.at[gdf_out.index[idx], h_name] = rec[h_name]
+        gdf_out.at[gdf_out.index[idx], t_name] = rec[t_name]
 
     import json as _json
 

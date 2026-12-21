@@ -70,7 +70,10 @@ class GwasWorker(BaseWorker):
         n_pcs = int(parameters.get("n_pcs", 3))
         phenotype_agg = parameters.get("phenotype_agg", "mean")
         study_id = parameters["study_id"]
+        # Older submissions wrote the string "None" for no dataset.
         dataset_id = parameters.get("dataset_id")
+        if dataset_id in ("", "None", "null"):
+            dataset_id = None
         experiment_id = parameters.get("experiment_id")
         season_id = parameters.get("season_id")
         site_id = parameters.get("site_id")

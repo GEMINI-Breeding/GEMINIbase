@@ -246,6 +246,10 @@ class PCAResponse(RESTAPIBase):
     trait_names: List[str]
     row_kind: Literal["plot", "accession"]
     message: Optional[str] = None
+    # Traits left out for having values on too few rows, and rows left out
+    # for missing one of the traits used.
+    dropped_traits: List[str] = []
+    n_rows_total: int = 0
 
 
 class GGEPoint(RESTAPIBase):
@@ -287,6 +291,7 @@ class ManovaPanel(RESTAPIBase):
     # term carries the 4 standard MANOVA test statistics.
     terms: dict[str, List[ManovaStat]] = {}
     message: Optional[str] = None
+    dropped_traits: List[str] = []
 
 
 class ManovaResponse(RESTAPIBase):
@@ -411,6 +416,46 @@ def _fetch_long(req: MultivariateRequest) -> tuple[pd.DataFrame, int]:
     return pd.DataFrame(rows), n_fetched
 
 
+def _trait_date_scopes(names: list[str]) -> dict[str, str]:
+    """Each trait's date scope from traits.trait_info.date_scope, set at
+    upload: "season" (measured once: yield, seed weight), "nearest" (dated
+    hand measurements shown at the closest flight); others are "date"."""
+    if not names:
+        return {}
+    try:
+        with db_engine.get_session() as session:
+            rows = session.execute(
+                text(
+                    "SELECT trait_name, trait_info->>'date_scope' FROM gemini.traits "
+                    "WHERE trait_name = ANY(:names)"
+                ),
+                {"names": list(names)},
+            ).all()
+    except Exception as e:  # an older database: every trait on its date
+        logger.warning(f"trait date scopes unavailable: {e}")
+        return {}
+    return {n: s for n, s in rows if s in ("season", "nearest")}
+
+
+def _on_date(work: pd.DataFrame, day: date) -> pd.DataFrame:
+    """Rows that belong to one date: those recorded on it, every row of a
+    season-wide trait, and rows of a "nearest" trait whose closest flight
+    (a date of the date-scoped traits) is that date."""
+    cd = pd.to_datetime(work["collection_date"]).dt.date
+    scopes = _trait_date_scopes(sorted(work["trait_name"].dropna().unique()))
+    scope = work["trait_name"].map(lambda t: scopes.get(t, "date"))
+    keep = (scope == "date") & (cd == day)
+    keep |= scope == "season"
+    near = scope == "nearest"
+    if near.any():
+        flights = sorted({d for d in cd[scope == "date"].dropna()})
+        if flights:
+            def closest(d):
+                return min(flights, key=lambda f: (abs((f - d).days), f)) if d else None
+            keep |= near & (cd.map(closest) == day)
+    return work[keep]
+
+
 def _aggregate_per_plot(df: pd.DataFrame, req: MultivariateRequest) -> pd.DataFrame:
     """Collapse multiple measurements per (plot, trait) into one value.
 
@@ -448,9 +493,9 @@ def _aggregate_per_plot(df: pd.DataFrame, req: MultivariateRequest) -> pd.DataFr
     elif req.aggregation == "date":
         if req.aggregation_date is None:
             raise ValueError("aggregation_date is required when aggregation == 'date'")
-        work["_cd"] = pd.to_datetime(work["collection_date"]).dt.date
-        work = work[work["_cd"] == req.aggregation_date]
-        work.drop(columns=["_cd"], inplace=True)
+        # The date's records, plus season-wide traits and those snapped to
+        # their closest flight (_on_date).
+        work = _on_date(work, req.aggregation_date)
         # After filtering to one date, take the mean for any remaining dups.
         agg_fn = "mean"
         sort_col = None
@@ -1068,6 +1113,24 @@ def _build_anova_panels(wide: pd.DataFrame, trait_names: List[str]) -> List[Anov
     return panels
 
 
+def _usable_traits(
+    frame: pd.DataFrame, trait_names: List[str], min_cover: float = 0.5
+) -> tuple[List[str], List[str]]:
+    """Traits with values on at least ``min_cover`` of the rows that have any.
+
+    Methods that need complete rows (PCA, MANOVA) lose every row to one
+    sparse trait, such as a trait measured in another crop or only on a few
+    plots. Returns (kept, dropped).
+    """
+    present = [t for t in trait_names if t in frame.columns and frame[t].notna().any()]
+    if not present:
+        return [], list(trait_names)
+    rows = frame[present].notna().any(axis=1)
+    n = int(rows.sum())
+    kept = [t for t in present if frame.loc[rows, t].notna().sum() >= min_cover * n]
+    return kept, [t for t in trait_names if t not in kept]
+
+
 def _run_pca(
     wide: pd.DataFrame,
     trait_names: List[str],
@@ -1078,9 +1141,10 @@ def _run_pca(
     Drops rows with any NaN across the requested traits (PCA requires a
     complete matrix). Returns at most min(5, n_traits, n_rank) components.
     """
-    available = [t for t in trait_names if t in wide.columns]
+    available, dropped = _usable_traits(wide, trait_names)
     if len(available) < 3:
         return PCAResponse(
+            dropped_traits=dropped,
             status="insufficient_data",
             n_records_fetched=0,
             n_components=0,
@@ -1092,10 +1156,13 @@ def _run_pca(
             message="PCA needs at least 3 traits with values.",
         )
 
+    n_total = int(wide[available].notna().any(axis=1).sum())
     work = wide.dropna(subset=available).copy()
     n_rows = len(work)
     if n_rows < 3:
         return PCAResponse(
+            dropped_traits=dropped,
+            n_rows_total=n_total,
             status="insufficient_data",
             n_records_fetched=0,
             n_components=0,
@@ -1181,6 +1248,8 @@ def _run_pca(
         loadings=pca_loadings,
         trait_names=available,
         row_kind=row_kind,
+        dropped_traits=dropped,
+        n_rows_total=n_total,
     )
 
 
@@ -1362,6 +1431,18 @@ def _one_way_manova_panel(
     """Per-env MANOVA on (trait_1, ..., trait_k) ~ C(accession_name)."""
     from statsmodels.multivariate.manova import MANOVA
 
+    trait_names, dropped = _usable_traits(sub, trait_names)
+    if len(trait_names) < 2:
+        return ManovaPanel(
+            env_label=env_label,
+            kind="one_way",
+            n_obs=0,
+            n_groups=0,
+            n_traits=len(trait_names),
+            replication_status="insufficient_data",
+            message="Fewer than 2 of the chosen traits have values here.",
+            dropped_traits=dropped,
+        )
     work = sub[["accession_name", *trait_names]].dropna()
     work = work[work["accession_name"].notna()]
     n_obs = int(len(work))
@@ -1380,6 +1461,7 @@ def _one_way_manova_panel(
                 f"Need at least {n_traits + 2} observations and 2 accessions "
                 "to run MANOVA."
             ),
+            dropped_traits=dropped,
         )
 
     rep_counts = work.groupby("accession_name").size()
@@ -1421,6 +1503,7 @@ def _one_way_manova_panel(
         n_traits=n_traits,
         replication_status="replicated",
         terms=terms,
+        dropped_traits=dropped,
     )
 
 
@@ -1482,8 +1565,8 @@ def _build_manova_panels(
     panels: list[ManovaPanel] = []
     if wide.empty:
         return panels
-    # Keep only traits that survived aggregation.
-    available = [t for t in trait_names if t in wide.columns]
+    # Keep only traits with values on most rows (complete rows are needed).
+    available, _ = _usable_traits(wide, trait_names)
     if len(available) < 2:
         return panels
 

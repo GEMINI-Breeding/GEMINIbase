@@ -227,3 +227,51 @@ def test_a_run_of_some_plots_keeps_the_others():
     merged = merge_by_plot(old, new, lambda x: x["plot"])
     assert [(str(x["plot"]), x["v"]) for x in merged] == [("1", "a"), ("3", "c"), ("2", "B"), ("4", "D")]
     assert merge_by_plot([], new, lambda x: x["plot"]) == new
+
+
+def test_a_missing_companion_does_not_shift_the_pairs_after_it():
+    primary = {f"v{i}": (float(i), i) for i in range(1, 8)}
+    companion = {f"t{i}": (float(i), i) for i in range(1, 8) if i != 3}
+    got = C.pair(primary, companion)
+    assert {k: v[0] for k, v in got.items()} == {f"v{i}": f"t{i}" for i in range(1, 8) if i != 3}
+
+
+def test_flight_alignment_finds_the_pairs_that_agree_among_stray_ones():
+    good = [C.Alignment(2.9, 1100.0 + d, 700.0 - d, 0.7) for d in (0, 5, 10)]
+    stray = [C.Alignment(k, x, y, 0.4) for k, x, y in ((1.0, 5, 9), (4.2, 600, 100), (1.6, 1700, 2000), (4.8, 900, 300),
+                                                       (6.0, 200, 50), (2.2, 2400, 1500))]
+    a = C.flight_alignment(good + stray)
+    assert a["pairs_used"] == 3 and abs(a["x0"] - 1105) < 1
+    with pytest.raises(ValueError):
+        C.flight_alignment(good[:2] + stray)
+    with pytest.raises(ValueError):                   # a score above 1 is a rounding artefact, not a match
+        C.flight_alignment([C.Alignment(1.0, 1.0, 1.0, 6246.0)] * 3)
+
+
+def _edge_field():
+    """A plot with one 10 cm plant on bare soil, 0.5 cm thermal cells: leaf 28 °C, soil 50 °C,
+    and the thermal reading blurred 2 cm into the leaf's edge (what misregistration does)."""
+    plant = np.zeros((120, 120), np.float32)
+    plant[40:80, 40:80] = 1.0
+    temp = np.full(plant.shape, 50.0)
+    temp[40:80, 40:80] = 28.0
+    for k in range(4):                      # 2 cm of warm rim inside the leaf
+        temp[40 + k:80 - k, 40 + k] = temp[40 + k:80 - k, 79 - k] = 40.0
+        temp[40 + k, 40 + k:80 - k] = temp[79 - k, 40 + k:80 - k] = 40.0
+    return temp, plant, np.ones(plant.shape, bool)
+
+
+def test_canopy_keeps_its_distance_from_soil():
+    temp, plant, valid = _edge_field()
+    near = C.canopy_from_fraction(temp, plant, valid)                 # within one cell
+    far = C.canopy_from_fraction(temp, plant, valid, gsd_cm=0.5)      # within 4 cm
+    assert near["canopy_mean_c"] > 30.0
+    assert far["canopy_mean_c"] == pytest.approx(28.0, abs=0.01)
+    assert far["plant_cells_rule"] == ">= 0.8 within 4 cm"
+
+
+def test_small_plants_fall_back_to_a_shorter_distance():
+    temp, plant, valid = _edge_field()
+    # at 0.25 cm cells, 4 cm leaves 8x8 cells (< 100), 2 cm leaves 24x24
+    out = C.canopy_from_fraction(temp, plant, valid, gsd_cm=0.25)
+    assert out["plant_cells_rule"] == ">= 0.8 within 2 cm"

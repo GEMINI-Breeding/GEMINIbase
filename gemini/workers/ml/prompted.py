@@ -122,11 +122,84 @@ def _to_predictions(result: Any, names: List[str], default_class: str) -> List[d
     return out
 
 
+TILE = 640          # YOLOE's input size
+
+
+def _windows(size: int, tile: int = TILE, overlap: int = 64) -> List[int]:
+    """Start offsets of tiles covering ``size`` pixels with some overlap."""
+    if size <= tile:
+        return [0]
+    step = tile - overlap
+    starts = list(range(0, size - tile, step))
+    return starts + [size - tile]
+
+
+def _iou(a: dict, b: dict) -> float:
+    ax0, ay0, ax1, ay1 = a["x"] - a["width"] / 2, a["y"] - a["height"] / 2, a["x"] + a["width"] / 2, a["y"] + a["height"] / 2
+    bx0, by0, bx1, by1 = b["x"] - b["width"] / 2, b["y"] - b["height"] / 2, b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
+    iw, ih = max(0.0, min(ax1, bx1) - max(ax0, bx0)), max(0.0, min(ay1, by1) - max(ay0, by0))
+    inter = iw * ih
+    union = a["width"] * a["height"] + b["width"] * b["height"] - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _similar_tiled(image: str, boxes: List[List[float]], classes: List[str], conf: float,
+                   weights: str) -> Optional[List[dict]]:
+    """Find similar on a large image with small examples, tile by tile.
+
+    YOLOE resizes its input to 640 px: on a whole plot image (thousands of
+    pixels wide) a 20-px flower becomes a few pixels and nothing is found.
+    The examples' own 640-px window is the reference; every 640-px tile of
+    the image is searched against it, and overlapping finds are merged.
+    None when tiling does not apply (small image, large or spread examples).
+    """
+    import tempfile
+
+    from PIL import Image
+
+    im = Image.open(image).convert("RGB")
+    w, h = im.size
+    if max(w, h) <= TILE * 1.5 or not boxes:
+        return None
+    bx0, by0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    bx1, by1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+    if bx1 - bx0 > TILE * 0.8 or by1 - by0 > TILE * 0.8:
+        return None
+    rx = int(min(max(0, (bx0 + bx1) / 2 - TILE / 2), max(0, w - TILE)))
+    ry = int(min(max(0, (by0 + by1) / 2 - TILE / 2), max(0, h - TILE)))
+    local = [[b[0] - rx, b[1] - ry, b[2] - rx, b[3] - ry] for b in boxes]
+    found: List[dict] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        ref = os.path.join(tmp, "ref.png")
+        im.crop((rx, ry, rx + TILE, ry + TILE)).save(ref)
+        for y0 in _windows(h):
+            for x0 in _windows(w):
+                tile = os.path.join(tmp, f"t_{x0}_{y0}.png")
+                im.crop((x0, y0, x0 + TILE, y0 + TILE)).save(tile)
+                for p in similar(tile, local, classes, refer_image=ref, conf=conf, weights=weights):
+                    p["x"] += x0
+                    p["y"] += y0
+                    for pt in p.get("points") or []:
+                        pt["x"] += x0
+                        pt["y"] += y0
+                    found.append(p)
+    kept: List[dict] = []
+    for p in sorted(found, key=lambda q: -q["confidence"]):
+        if all(_iou(p, k) < 0.5 for k in kept):
+            kept.append(p)
+    return kept
+
+
 def similar(image: str, boxes: List[List[float]], classes: List[str],
             refer_image: Optional[str] = None, conf: float = 0.25,
             weights: str = YOLOE_WEIGHTS) -> List[dict]:
     """Every object like the example boxes ([x1, y1, x2, y2], image pixels;
-    on ``refer_image`` when given, else on ``image``)."""
+    on ``refer_image`` when given, else on ``image``). Large images with small
+    examples are searched in 640-px tiles (see ``_similar_tiled``)."""
+    if refer_image is None:
+        tiled = _similar_tiled(image, boxes, classes, conf, weights)
+        if tiled is not None:
+            return tiled
     import numpy as np
     from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
 

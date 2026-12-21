@@ -43,3 +43,71 @@ def test_crops_of_a_plot_count_once():
     r = _run("Processed/x/PlotFrames/crops/", names, per)
     assert r["counts_by_plot"] == {"1": 5}
     assert "summed_over_tiles" not in r
+
+
+def test_scoring_names_every_image_and_skips_listing():
+    """A test set's images, named one by one from several dates: each is
+    its own entry (same plot on two dates included), nothing is listed."""
+    client = MagicMock()
+    spec = SimpleNamespace(display_id="m", source="local", task_type="detection")
+    me = W.MlWorker.__new__(W.MlWorker)
+    me.report_progress = MagicMock()
+    me.is_cancelled = MagicMock(return_value=False)
+    names = [
+        "Processed/a/2026-07-27/PlotImages/plot_1_accession_A.png",
+        "Processed/a/2026-08-03/PlotImages/plot_1_accession_A.png",
+        "Processed/a/2026-08-03/PlotImages/notes.txt",
+    ]
+
+    def predict(_spec, local, _p):
+        return [{"class": "flower", "confidence": 0.9}] * 2
+
+    with patch.object(W, "_get_minio_client", return_value=client), \
+            patch.object(W, "_resolve_model_spec", return_value=spec), \
+            patch.object(W, "_predict", side_effect=predict):
+        r = me._locate_plants_batch(
+            "job", {"images_prefix": "Processed/a/", "image_names": names}
+        )
+    client.list_objects.assert_not_called()
+    assert r["counts_by_plot"] == {names[0]: 2, names[1]: 2}
+    assert "ingested" not in r
+
+
+def test_a_subset_of_plots_is_keyed_by_plot_and_counted_apart():
+    """Some of a flight's plots (a treatment, a sample): only those images,
+    keyed by plot like a whole run, with boundaries counted into Analyze
+    under the subset's own dataset so another subset does not replace it."""
+    client = MagicMock()
+    spec = SimpleNamespace(display_id="m", source="local", task_type="detection")
+    me = W.MlWorker.__new__(W.MlWorker)
+    me.report_progress = MagicMock()
+    me.is_cancelled = MagicMock(return_value=False)
+    me._ingest_detection_counts = MagicMock(return_value={"records": 2})
+    prefix = "Processed/a/2026-07-13/Drone/RGB/PlotImages/"
+    names = [prefix + "plot_3_accession_A.png", prefix + "plot_9_accession_B.png"]
+    boundaries = {"type": "FeatureCollection", "features": []}
+
+    def predict(_spec, local, _p):
+        return [{"class": "flower", "confidence": 0.9}] * 4
+
+    with patch.object(W, "_get_minio_client", return_value=client), \
+            patch.object(W, "_resolve_model_spec", return_value=spec), \
+            patch.object(W, "_predict", side_effect=predict), \
+            patch.object(W, "_run_dataset_name", return_value="ds"):
+        r = me._locate_plants_batch(
+            "job",
+            {
+                "images_prefix": prefix,
+                "image_names": names,
+                "image_subset": True,
+                "subset_label": "treatment Deficit",
+                "count_label": "flower v2",
+                "boundaries": boundaries,
+                "output_predictions_path": "Processed/a/out.json",
+            },
+        )
+    client.list_objects.assert_not_called()
+    assert r["counts_by_plot"] == {"3": 4, "9": 4}
+    kw = me._ingest_detection_counts.call_args.kwargs
+    assert kw["label"] == "flower v2"
+    assert kw["dataset_label"] == "flower v2 · treatment Deficit"
