@@ -115,3 +115,30 @@ def test_single_date_has_no_best_date():
     rows = [{"date": "2026-08-17", "plot": str(p), "accession": a, "x": float(p),
              "y": 2.0 * p, "days_apart": 0} for p, a in PLOTS]
     assert "best_date" not in check(pd.DataFrame(rows), "same")
+
+
+def test_trait_recorded_once_is_a_season_reference_for_every_flight():
+    from gemini.rest_api.controllers.trait_check import reference_from_trait
+    rows = []
+    for d in ("2026-07-06", "2026-08-10"):
+        for p, a in PLOTS:
+            rows.append({"plot_number": p, "plot_row_number": None, "plot_column_number": None,
+                         "accession_name": a, "collection_date": d, "flowers": float(p), "FT DAP": None})
+    for p, a in PLOTS:  # uploaded at harvest
+        rows.append({"plot_number": p, "plot_row_number": None, "plot_column_number": None,
+                     "accession_name": a, "collection_date": "2026-12-05", "flowers": None, "FT DAP": 60.0 + p})
+    wide = pd.DataFrame(rows)
+    groups = reference_from_trait(wide, "FT DAP")
+    assert len(groups) == 1 and groups[0][0] is None and len(groups[0][1]) == len(PLOTS)
+    pairs = pair_records(wide.drop(columns=["FT DAP"]), "flowers", groups[0][1], "FT DAP")
+    assert sorted(set(pairs["date"])) == ["2026-07-06", "2026-08-10"]
+    assert check(pairs, "related")["overall"]["spearman"] == 1.0
+
+
+def test_trait_recorded_on_several_dates_pairs_date_by_date():
+    from gemini.rest_api.controllers.trait_check import reference_from_trait
+    rows = [{"plot_number": p, "plot_row_number": None, "plot_column_number": None, "accession_name": a,
+             "collection_date": d, "hand": float(p)} for d in ("2026-08-10", "2026-08-31") for p, a in PLOTS]
+    groups = reference_from_trait(pd.DataFrame(rows), "hand")
+    assert [str(d) for d, _ in groups] == ["2026-08-10", "2026-08-31"]
+    assert reference_from_trait(pd.DataFrame(rows), "missing") == []

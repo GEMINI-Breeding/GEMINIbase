@@ -247,3 +247,31 @@ def check(pairs: pd.DataFrame, mode: Mode) -> dict:
                 "held_out": _cross_validated(pairs),
             }
     return out
+
+
+def reference_from_trait(wide: pd.DataFrame, ref_trait: str) -> list[tuple[Optional[date], list[dict]]]:
+    """A trait already in the app (field data uploaded as trait records) as
+    reference plots, by date: [(date, plots)]. A trait recorded on a single
+    date is a once-per-season measurement (days to flowering, yield, often
+    dated by the upload): its date is None, so it pairs with every flight.
+    Measured on several dates, each date pairs with its nearest flight."""
+    if wide.empty or ref_trait not in wide.columns:
+        return []
+    rows = wide.dropna(subset=[ref_trait]).copy()
+    if rows.empty:
+        return []
+    rows["_d"] = pd.to_datetime(rows["collection_date"]).dt.date
+    days = sorted(set(rows["_d"]))
+
+    def plots(sub: pd.DataFrame) -> list[dict]:
+        return [{
+            "plot_id": None if pd.isna(r.get("plot_number")) else str(r.get("plot_number")),
+            "plot_row": r.get("plot_row_number"),
+            "plot_column": r.get("plot_column_number"),
+            "accession": r.get("accession_name"),
+            "traits": {ref_trait: r[ref_trait]},
+        } for _, r in sub.iterrows()]
+
+    if len(days) == 1:
+        return [(None, plots(rows))]
+    return [(d, plots(rows[rows["_d"] == d])) for d in days]

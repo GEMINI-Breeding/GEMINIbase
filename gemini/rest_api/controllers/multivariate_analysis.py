@@ -2197,6 +2197,16 @@ class MultiVariateAnalysisController(Controller):
         from gemini.rest_api.controllers.trait_check import check, pair_records
 
         try:
+            if data.reference_trait:
+                return self._trait_check_against_trait(data)
+            if not data.reference_dataset_id or not data.reference_column:
+                return Response(
+                    content=RESTAPIError(
+                        error="invalid_request",
+                        error_description="Name a reference: reference_dataset_id and reference_column, or reference_trait.",
+                    ),
+                    status_code=400,
+                )
             ds = ReferenceDataset.get_by_id(id=data.reference_dataset_id)
             if ds is None:
                 return Response(
@@ -2265,6 +2275,53 @@ class MultiVariateAnalysisController(Controller):
                 status_code=500,
             )
 
+    def _trait_check_against_trait(self, data: "TraitCheckRequest") -> Response:
+        from gemini.rest_api.controllers.trait_check import check, pair_records, reference_from_trait
+
+        ref = data.reference_trait
+        if ref == data.trait_name:
+            return Response(
+                content=RESTAPIError(error="invalid_request", error_description="Pick a different trait as the reference."),
+                status_code=400,
+            )
+        req = MultivariateRequest(
+            trait_names=[data.trait_name, ref],
+            experiment_names=data.experiment_names,
+            season_names=data.season_names,
+            site_names=data.site_names,
+            populations=data.populations,
+            per_date=True,
+        )
+        df, n_fetched = _fetch_long(req)
+        if n_fetched > ROW_LIMIT:
+            return Response(
+                content=RESTAPIError(error="too_large", error_description="Too many records: narrow the filters."),
+                status_code=400,
+            )
+        wide = _aggregate_per_plot(df, req) if not df.empty else df
+        image = wide.drop(columns=[ref]) if ref in wide.columns else wide
+        groups = reference_from_trait(wide, ref)
+        parts = [pair_records(image, data.trait_name, plots, ref, ref_date=d, max_days=data.max_days)
+                 for d, plots in groups]
+        parts = [p for p in parts if not p.empty]
+        pairs = pd.concat(parts, ignore_index=True) if parts else pair_records(image, data.trait_name, [], ref)
+        out = check(pairs, data.mode)
+        dates = [d for d, _ in groups]
+        out.update({
+            "trait_name": data.trait_name,
+            "reference": {
+                "dataset_id": None,
+                "dataset": "trait in the app",
+                "column": ref,
+                "trait": ref,
+                # Recorded once: a season measurement (pairs with every flight).
+                "date": None if dates in ([], [None]) else ", ".join(str(d) for d in dates[:6]),
+                "dates": [str(d) for d in dates if d],
+            },
+            "pairs": pairs.head(5000).to_dict(orient="records"),
+        })
+        return Response(content=out, status_code=200)
+
     @post(path="/trait_check/status", sync_to_thread=True)
     def trait_check_status(self, data: "TraitCheckStatus") -> Response:
         """Save a trait's field-check state in traits.trait_info.field_check
@@ -2314,8 +2371,11 @@ class TraitCheckRequest(RESTAPIBase):
     calibration) or "related" (correlations only)."""
 
     trait_name: str
-    reference_dataset_id: str
-    reference_column: str
+    # The reference: a column of a reference dataset, or another trait in
+    # the app (field data uploaded as trait records) named by reference_trait.
+    reference_dataset_id: Optional[str] = None
+    reference_column: Optional[str] = None
+    reference_trait: Optional[str] = None
     mode: Literal["same", "related"] = "related"
     experiment_names: Optional[List[str]] = None
     season_names: Optional[List[str]] = None
