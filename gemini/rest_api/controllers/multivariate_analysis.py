@@ -2184,3 +2184,152 @@ class MultiVariateAnalysisController(Controller):
                 ),
                 status_code=500,
             )
+
+    # ------------------------------------------------------------------
+    # An image trait against field measurements (trait_check.py)
+    # ------------------------------------------------------------------
+
+    @post(path="/trait_check", sync_to_thread=True)
+    def trait_check(self, data: "TraitCheckRequest") -> Response:
+        """Pair an image trait with a reference column plot by plot and
+        measure how well they agree (see trait_check.check)."""
+        from gemini.api.reference_data import ReferenceDataset
+        from gemini.rest_api.controllers.trait_check import check, pair_records
+
+        try:
+            ds = ReferenceDataset.get_by_id(id=data.reference_dataset_id)
+            if ds is None:
+                return Response(
+                    content=RESTAPIError(
+                        error="not_found",
+                        error_description="The reference dataset was not found.",
+                    ),
+                    status_code=404,
+                )
+            if data.reference_column not in (ds.trait_columns or []):
+                return Response(
+                    content=RESTAPIError(
+                        error="invalid_request",
+                        error_description=(
+                            f"'{data.reference_column}' is not a column of "
+                            f"{ds.name}: {', '.join(ds.trait_columns or [])}."
+                        ),
+                    ),
+                    status_code=400,
+                )
+            req = MultivariateRequest(
+                trait_names=[data.trait_name],
+                experiment_names=data.experiment_names,
+                season_names=data.season_names,
+                site_names=data.site_names,
+                populations=data.populations,
+                per_date=True,
+            )
+            df, n_fetched = _fetch_long(req)
+            if n_fetched > ROW_LIMIT:
+                return Response(
+                    content=RESTAPIError(
+                        error="too_large",
+                        error_description="Too many records: narrow the filters.",
+                    ),
+                    status_code=400,
+                )
+            wide = _aggregate_per_plot(df, req) if not df.empty else df
+            pairs = pair_records(
+                wide,
+                data.trait_name,
+                ds.get_plots(),
+                data.reference_column,
+                ref_date=ds.dataset_date,
+                max_days=data.max_days,
+            )
+            out = check(pairs, data.mode)
+            out.update({
+                "trait_name": data.trait_name,
+                "reference": {
+                    "dataset_id": str(ds.id),
+                    "dataset": ds.name,
+                    "column": data.reference_column,
+                    "date": ds.dataset_date.isoformat() if ds.dataset_date else None,
+                },
+                "pairs": pairs.head(5000).to_dict(orient="records"),
+            })
+            return Response(content=out, status_code=200)
+        except Exception as e:
+            logger.exception("trait_check failed")
+            return Response(
+                content=RESTAPIError(
+                    error=str(e),
+                    error_description="Failed to check the trait against the reference.",
+                ),
+                status_code=500,
+            )
+
+    @post(path="/trait_check/status", sync_to_thread=True)
+    def trait_check_status(self, data: "TraitCheckStatus") -> Response:
+        """Save a trait's field-check state in traits.trait_info.field_check
+        (the traits table, never the records)."""
+        import json
+
+        try:
+            value = {
+                "status": data.status,
+                "summary": data.summary or {},
+                "at": datetime.now().isoformat(timespec="seconds"),
+            }
+            with db_engine.get_session() as session:
+                n = session.execute(
+                    text(
+                        "UPDATE gemini.traits SET trait_info = "
+                        "COALESCE(trait_info, '{}'::jsonb) || "
+                        "jsonb_build_object('field_check', CAST(:v AS jsonb)) "
+                        "WHERE trait_name = :name"
+                    ),
+                    {"v": json.dumps(value), "name": data.trait_name},
+                ).rowcount
+                session.commit()
+            if not n:
+                return Response(
+                    content=RESTAPIError(
+                        error="not_found",
+                        error_description=f"No trait named {data.trait_name}.",
+                    ),
+                    status_code=404,
+                )
+            return Response(content={"trait_name": data.trait_name, **value}, status_code=200)
+        except Exception as e:
+            logger.exception("trait_check_status failed")
+            return Response(
+                content=RESTAPIError(
+                    error=str(e),
+                    error_description="Failed to save the trait's check.",
+                ),
+                status_code=500,
+            )
+
+
+class TraitCheckRequest(RESTAPIBase):
+    """An image trait (by name, in a scope) against one column of a
+    reference dataset. ``mode``: "same" quantity (error, scale and a
+    calibration) or "related" (correlations only)."""
+
+    trait_name: str
+    reference_dataset_id: str
+    reference_column: str
+    mode: Literal["same", "related"] = "related"
+    experiment_names: Optional[List[str]] = None
+    season_names: Optional[List[str]] = None
+    site_names: Optional[List[str]] = None
+    populations: Optional[List[str]] = None
+    # A dated reference pairs with the nearest flight within this many days.
+    max_days: int = 3
+
+
+class TraitCheckStatus(RESTAPIBase):
+    """A trait's field-check state: "checked" (compared with field data),
+    "calibrated" (a calibrated copy exists), or "acknowledged" (used
+    without field data, knowingly)."""
+
+    trait_name: str
+    status: Literal["checked", "calibrated", "acknowledged"]
+    summary: Optional[dict] = None

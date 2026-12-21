@@ -1,0 +1,97 @@
+"""Pure-helper tests for checking an image trait against field measurements."""
+
+from datetime import date
+
+import numpy as np
+import pandas as pd
+
+from gemini.rest_api.controllers.trait_check import check, pair_records
+
+
+def _image(dates, plots, f):
+    rows = []
+    for d in dates:
+        for p, acc in plots:
+            rows.append({
+                "plot_number": p, "plot_row_number": None, "plot_column_number": None,
+                "accession_name": acc, "collection_date": d, "count": f(d, p),
+            })
+    return pd.DataFrame(rows)
+
+
+PLOTS = [(i, f"G{i % 4}") for i in range(1, 13)]
+
+
+def test_dated_reference_pairs_with_the_nearest_flight_only():
+    img = _image(["2026-08-10", "2026-08-17"], PLOTS, lambda d, p: float(p))
+    ref = [{"plot_id": str(p), "traits": {"hand": 2.0 * p}} for p, _ in PLOTS]
+    pairs = pair_records(img, "count", ref, "hand", ref_date=date(2026, 8, 18))
+    assert set(pairs["date"]) == {"2026-08-17"}
+    assert pairs["days_apart"].iloc[0] == 1
+    assert len(pairs) == 12
+
+
+def test_dated_reference_too_far_from_any_flight_pairs_nothing():
+    img = _image(["2026-08-10"], PLOTS, lambda d, p: float(p))
+    ref = [{"plot_id": str(p), "traits": {"hand": 1.0}} for p, _ in PLOTS]
+    assert pair_records(img, "count", ref, "hand", ref_date=date(2026, 8, 20)).empty
+
+
+def test_undated_reference_pairs_with_every_flight():
+    img = _image(["2026-07-13", "2026-08-17"], PLOTS, lambda d, p: float(p))
+    ref = [{"plot_id": p, "traits": {"yield": 10.0 * p}} for p, _ in PLOTS]
+    pairs = pair_records(img, "count", ref, "yield")
+    assert len(pairs) == 24
+    assert pairs["days_apart"].isna().all()
+
+
+def test_row_column_join_when_plot_ids_differ():
+    img = pd.DataFrame([{
+        "plot_number": 99, "plot_row_number": 2, "plot_column_number": 3,
+        "accession_name": "A", "collection_date": "2026-08-17", "count": 5.0,
+    }])
+    ref = [{"plot_id": "x1", "plot_row": "2", "plot_column": "3", "traits": {"hand": 4}}]
+    pairs = pair_records(img, "count", ref, "hand")
+    assert pairs["y"].tolist() == [4.0]
+
+
+def test_same_quantity_reports_scale_bias_and_calibration():
+    # The image counts half of what is in the field, plus a little noise.
+    rng = np.random.default_rng(0)
+    dates = ["2026-08-10", "2026-08-17", "2026-08-24"]
+    truth = {(d, p): 5.0 + 3 * p + 2 * i for i, d in enumerate(dates) for p, _ in PLOTS}
+    rows = [{"date": d, "plot": str(p), "accession": a, "x": truth[(d, p)] / 2 + rng.normal(0, .3),
+             "y": truth[(d, p)], "days_apart": 0} for d in dates for p, a in PLOTS]
+    out = check(pd.DataFrame(rows), "same")
+    assert out["status"] == "ok"
+    o = out["overall"]
+    assert o["spearman"] > 0.95
+    assert o["bias"] < 0  # the image undercounts
+    assert abs(o["slope"] - 2) < 0.2  # the scale is off by two
+    cal = out["calibration"]
+    assert cal["held_out"]["held_out_by"] == "date"
+    assert cal["held_out"]["rmse"] < 1.5
+    assert len(out["dates"]) == 3
+
+
+def test_related_quantity_reports_correlations_only():
+    rows = [{"date": "2026-07-13", "plot": str(p), "accession": a, "x": float(p),
+             "y": 80.0 - p, "days_apart": None} for p, a in PLOTS]
+    out = check(pd.DataFrame(rows), "related")
+    o = out["overall"]
+    assert o["spearman"] == -1.0
+    assert "bias" not in o and "calibration" not in out
+    assert o["n_genotypes"] == 4
+
+
+def test_single_date_calibration_holds_out_groups_of_plots():
+    rows = [{"date": "2026-08-17", "plot": str(p), "accession": a, "x": float(p),
+             "y": 2.0 * p + 1, "days_apart": 0} for p, a in PLOTS]
+    out = check(pd.DataFrame(rows), "same")
+    assert out["calibration"]["held_out"]["held_out_by"] == "plots"
+    assert out["calibration"]["held_out"]["rmse"] < 1e-6
+
+
+def test_no_pairs():
+    empty = pd.DataFrame(columns=["date", "plot", "accession", "x", "y", "days_apart"])
+    assert check(empty, "same")["status"] == "no_pairs"
