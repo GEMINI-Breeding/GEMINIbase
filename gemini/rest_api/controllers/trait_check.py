@@ -231,6 +231,13 @@ def check(pairs: pd.DataFrame, mode: Mode) -> dict:
             for d, sub in sorted(pairs.groupby("date"), key=lambda kv: kv[0])
         ],
     }
+    # A reference measured once (flowering time, yield) pairs with every
+    # flight, and pooling those dates mixes early and late flights that
+    # relate to it in opposite ways. The date that ranks plots most like the
+    # reference is then the useful headline.
+    ranked = [b for b in out["dates"] if b.get("spearman") is not None and b["n_plots"] >= 5]
+    if len(out["dates"]) > 1 and ranked:
+        out["best_date"] = max(ranked, key=lambda b: (abs(b["spearman"]), b["n_plots"]))
     if mode == "same":
         f = _fit(pairs["x"].to_numpy(float), pairs["y"].to_numpy(float))
         if f:

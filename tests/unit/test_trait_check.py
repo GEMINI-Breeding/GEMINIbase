@@ -95,3 +95,23 @@ def test_single_date_calibration_holds_out_groups_of_plots():
 def test_no_pairs():
     empty = pd.DataFrame(columns=["date", "plot", "accession", "x", "y", "days_apart"])
     assert check(empty, "same")["status"] == "no_pairs"
+
+
+def test_undated_reference_names_the_date_that_ranks_plots_best():
+    # Early flights rank plots against the reference, late ones scramble them:
+    # pooled they blur, so the best date leads.
+    rng = np.random.default_rng(0)
+    rows = []
+    for d, noise in (("2026-07-06", 0.0), ("2026-08-10", 50.0), ("2026-09-08", 50.0)):
+        for p, a in PLOTS:
+            rows.append({"date": d, "plot": str(p), "accession": a, "x": p + rng.normal(0, noise),
+                         "y": float(p), "days_apart": None})
+    out = check(pd.DataFrame(rows), "related")
+    assert out["best_date"]["date"] == "2026-07-06"
+    assert out["best_date"]["spearman"] == 1.0
+
+
+def test_single_date_has_no_best_date():
+    rows = [{"date": "2026-08-17", "plot": str(p), "accession": a, "x": float(p),
+             "y": 2.0 * p, "days_apart": 0} for p, a in PLOTS]
+    assert "best_date" not in check(pd.DataFrame(rows), "same")
