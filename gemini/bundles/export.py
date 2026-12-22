@@ -160,3 +160,102 @@ def gather(scope: Scope) -> Bundle:
         records=records,
         references=refs,
     )
+
+
+# --- files --------------------------------------------------------------
+
+def select_files(storage, bucket: str, b: Bundle, scope: Scope, images: str, orthomosaics: bool) -> list[dict]:
+    """The files in storage the bundle carries: for each season, site and
+    population of ``b``, the flights in the date range. Each entry: object,
+    member (its name in the bundle), kind and size."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gemini.bundles.files import data_twins, is_date, kind, member_name, wanted
+
+    if images == "none":
+        return []
+    exp = b.experiment
+    pops = [p["population_name"] for p in exp.get("populations") or []]
+    roots = [(s["season_name"], si["site_name"], p)
+             for s in exp.get("seasons") or [] for si in exp.get("sites") or [] for p in pops]
+    d0 = scope.date_from.isoformat() if scope.date_from else None
+    d1 = scope.date_to.isoformat() if scope.date_to else None
+
+    def under(root: tuple) -> list[dict]:
+        season, site, pop = root
+        base = f"Processed/{season}/{b.name}/{site}/{pop}/"
+        folders, files = storage.list_folder(base, bucket_name=bucket)
+        listings = [files]
+        for f in folders:
+            name = f[len(base):].rstrip("/")
+            if is_date(name) and ((d0 and name < d0) or (d1 and name > d1)):
+                continue
+            listings.append(storage.list_files_with_metadata(bucket_name=bucket, prefix=f))
+        out = []
+        for listing in listings:
+            for o in listing:
+                rel = o["object_name"][len(base):]
+                if wanted(rel, images, orthomosaics):
+                    out.append({"object": o["object_name"], "size": int(o.get("size") or 0), "kind": kind(rel),
+                                "member": member_name("Processed", season, site, pop, rel)})
+        if images == "preview":
+            twins = data_twins([f["object"] for f in out if f["kind"] == "plot"])
+            out = [f for f in out if f["object"] not in twins]
+        return out
+
+    with ThreadPoolExecutor(8) as pool:
+        found = [f for part in pool.map(under, roots) for f in part]
+    order = {"plot": 0, "result": 1, "ortho": 2}
+    return sorted(found, key=lambda f: (order[f["kind"]], f["member"]))
+
+
+def file_members(storage, bucket: str, selected: list[dict], images: str, max_px: int, stats: dict, progress=None):
+    """``(member, content)`` for each selected file, read eight at a time.
+    Smaller copies when ``images`` is ``preview``; results' boxes scaled to
+    match. Fills ``stats``; files that cannot be read or made smaller are
+    left out and listed in its ``skipped``."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gemini.bundles.files import scale_results, shrink
+
+    scales: dict[str, float] = {}
+    stats.update(shrunk=0, unchanged=0, skipped=[], results_scaled=0, bytes_read=0)
+
+    def fetch(f: dict):
+        try:
+            resp = storage.download_file_stream(f["object"], bucket_name=bucket)
+            try:
+                raw = resp.read()
+            finally:
+                resp.close()
+                resp.release_conn()
+        except Exception as e:  # noqa: BLE001
+            return f, None, f"could not be read ({e})"
+        if images == "preview" and f["kind"] == "plot":
+            s = shrink(f["object"], raw, max_px)
+            if s.data is None:
+                return f, None, "could not be made smaller", len(raw)
+            return f, (s.data, s.scale), None, len(raw)
+        return f, (raw, 1.0), None, len(raw)
+
+    done = 0
+    with ThreadPoolExecutor(8) as pool:
+        for i in range(0, len(selected), 64):
+            for res in pool.map(fetch, selected[i:i + 64]):
+                f, got, err = res[0], res[1], res[2]
+                done += 1
+                if got is None:
+                    stats["skipped"].append(f"{f['object']}: {err}")
+                    continue
+                stats["bytes_read"] += res[3]
+                data, scale = got
+                if f["kind"] == "plot" and images == "preview":
+                    stats["shrunk" if scale != 1.0 else "unchanged"] += 1
+                    if scale != 1.0:
+                        scales[f["object"]] = scale
+                elif f["kind"] == "result" and scales and f["object"].lower().endswith(".json"):
+                    data, n = scale_results(data, scales)
+                    stats["results_scaled"] += n
+                yield f["member"], data
+            if progress:
+                progress("files", done, len(selected), bytes_read=stats["bytes_read"])

@@ -42,11 +42,27 @@ def localize_datasets(b: Bundle) -> Bundle:
         return b
     recs = b.records.assign(dataset_name=b.records["dataset_name"].map(
         lambda n: f"{n} · {b.name}" if n in taken else n))
-    return Bundle(experiment=b.experiment, plots=b.plots, records=recs, references=b.references, manifest=b.manifest)
+    return Bundle(experiment=b.experiment, plots=b.plots, records=recs, references=b.references, manifest=b.manifest,
+                  files=b.files)
 
 
-def existing(b: Bundle) -> Existing:
+def _file_prefixes(b: Bundle) -> list[str]:
+    from gemini.bundles.files import destination
+    return sorted({"/".join(destination(f["name"], b.name).split("/")[:5]) + "/" for f in b.files})
+
+
+def existing_files(b: Bundle, storage, bucket: str) -> set:
+    """The bundle's files that this install's storage holds already."""
+    have: set = set()
+    for prefix in _file_prefixes(b):
+        have |= {o["object_name"] for o in storage.list_files_with_metadata(bucket_name=bucket, prefix=prefix)}
+    return have
+
+
+def existing(b: Bundle, storage=None, bucket: Optional[str] = None) -> Existing:
     have = Existing()
+    if b.files and storage is not None:
+        have.files = existing_files(b, storage, bucket)
     with db_engine.get_session() as s:
         row = s.execute(text("SELECT id FROM gemini.experiments WHERE experiment_name = :n"), {"n": b.name}).first()
         names = lambda sql, **p: {r[0] for r in s.execute(text(sql), p)}  # noqa: E731
@@ -222,3 +238,54 @@ def import_bundle(b: Bundle) -> dict:
         added["references"] += 1
 
     return {"plan": todo, "added": added, "problems": problems}
+
+
+def import_files(b: Bundle, zfh, storage, bucket: str, bundle_object: str, progress=None) -> dict:
+    """Put the bundle's files in storage under the experiment's name here,
+    each checked against its checksum; files already here are left as they
+    are. Smaller copies get a note beside them saying what they are."""
+    import hashlib
+    import io
+    import zipfile
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gemini.bundles.files import PREVIEW_MARKER, destination, marker, rewrite_paths
+
+    source = b.manifest.get("experiment") or b.name
+    seasons = [x["season_name"] for x in b.experiment.get("seasons") or []]
+    info = b.manifest.get("images") or {}
+    preview = info.get("size") == "preview"
+    have = existing_files(b, storage, bucket)
+    todo = [f for f in b.files if destination(f["name"], b.name) not in have]
+    out = {"added": 0, "already": len(b.files) - len(todo), "bytes": 0, "problems": []}
+    sensor_dirs: set = set()
+
+    def put(item):
+        dest, data = item
+        storage.upload_file(dest, data_stream=io.BytesIO(data), bucket_name=bucket)
+        return len(data)
+
+    with zipfile.ZipFile(zfh) as z, ThreadPoolExecutor(8) as pool:
+        for i in range(0, len(todo), 64):
+            batch = []
+            for f in todo[i:i + 64]:
+                data = z.read(f["name"])
+                if hashlib.sha256(data).hexdigest() != f.get("sha256"):
+                    out["problems"].append(f"{f['name']} does not match its checksum; not added")
+                    continue
+                dest = destination(f["name"], b.name)
+                batch.append((dest, rewrite_paths(dest, data, seasons, source, b.name)))
+                parts = dest.split("/")
+                if preview and ("PlotFrames" in parts or "PlotImages" in parts):
+                    sensor_dirs.add("/".join(parts[:8]) + "/")
+            for n in pool.map(put, batch):
+                out["added"] += 1
+                out["bytes"] += n
+            if progress:
+                progress("files", i + len(todo[i:i + 64]), len(todo), bytes=out["bytes"])
+    for d in sorted(sensor_dirs):
+        storage.upload_file(d + PREVIEW_MARKER, data_stream=io.BytesIO(
+            marker(bundle_object, int(info.get("max_px") or 0), b.manifest.get("created_at"))),
+            content_type="application/json", bucket_name=bucket)
+    out["preview_folders"] = len(sensor_dirs)
+    return out

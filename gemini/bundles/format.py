@@ -8,13 +8,13 @@ import json
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import IO, Any, Optional
+from typing import IO, Any, Iterable, Optional
 
 import pandas as pd
 
 FORMAT = "gemi-bundle"
-VERSION = 1
-LEVELS = ("tables",)
+VERSION = 2          # what this app reads; a bundle without files is still written as 1
+LEVELS = ("tables", "images")
 
 # One row per trait record. Names, not ids: ids differ between installs.
 RECORD_COLUMNS = [
@@ -38,6 +38,8 @@ class Bundle:
     records: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=RECORD_COLUMNS))
     references: list[dict] = field(default_factory=list)
     manifest: dict = field(default_factory=dict)
+    # The files it carries (files/…): name, bytes, sha256. Read on import, one at a time.
+    files: list[dict] = field(default_factory=list)
 
     @property
     def name(self) -> str:
@@ -48,8 +50,11 @@ def _json(obj: Any) -> bytes:
     return json.dumps(obj, indent=1, default=str, ensure_ascii=False).encode()
 
 
-def write_bundle(fh: IO[bytes], b: Bundle, scope: Optional[dict] = None, source: Optional[dict] = None) -> dict:
-    """Write ``b`` as a zip to ``fh``; returns the manifest."""
+def write_bundle(fh: IO[bytes], b: Bundle, scope: Optional[dict] = None, source: Optional[dict] = None,
+                 files: Optional[Iterable[tuple[str, bytes]]] = None, images: Optional[dict] = None) -> dict:
+    """Write ``b`` as a zip to ``fh``; returns the manifest. ``files`` yields
+    ``(files/…, content)`` pairs, written as they come (``fh`` need not be
+    seekable), and ``images`` says how they were made (size, max_px, counts)."""
     records = b.records.reindex(columns=RECORD_COLUMNS)
     if "record_info" in records:
         records = records.assign(record_info=records["record_info"].map(
@@ -63,7 +68,7 @@ def write_bundle(fh: IO[bytes], b: Bundle, scope: Optional[dict] = None, source:
         members[f"reference/{i:03d}.json"] = _json(ref)
     manifest = {
         "format": FORMAT,
-        "version": VERSION,
+        "version": 1,
         "level": "tables",
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": source or {},
@@ -83,9 +88,23 @@ def write_bundle(fh: IO[bytes], b: Bundle, scope: Optional[dict] = None, source:
                   for name, data in members.items()},
     }
     with zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        z.writestr("manifest.json", _json(manifest))
         for name, data in members.items():
             z.writestr(name, data)
+        if files is not None:
+            from gemini.bundles.files import compress_type
+            n = 0
+            total = 0
+            for name, data in files:
+                if not name.startswith("files/") or name in manifest["files"]:
+                    raise ValueError(f"not a file member: {name}")
+                z.writestr(name, data, compress_type=compress_type(name))
+                manifest["files"][name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                n += 1
+                total += len(data)
+            manifest.update(version=VERSION, level="images", images={**(images or {}), "files": n, "bytes": total})
+            manifest["counts"]["files"] = n
+        # Last, so it can list what was streamed in before it.
+        z.writestr("manifest.json", _json(manifest))
     return manifest
 
 
@@ -105,9 +124,13 @@ def read_bundle(fh: IO[bytes]) -> Bundle:
         if int(manifest.get("version", 0)) > VERSION:
             raise BundleError(f"made by a newer app (bundle version {manifest.get('version')}); update this app to read it")
         data: dict[str, bytes] = {}
+        files: list[dict] = []
         for name, meta in (manifest.get("files") or {}).items():
             if name not in names:
                 raise BundleError(f"damaged bundle: {name} is missing")
+            if name.startswith("files/"):
+                files.append({"name": name, **meta})  # checked as it is imported
+                continue
             raw = z.read(name)
             if hashlib.sha256(raw).hexdigest() != meta.get("sha256"):
                 raise BundleError(f"damaged bundle: {name} does not match its checksum")
@@ -129,6 +152,7 @@ def read_bundle(fh: IO[bytes]) -> Bundle:
         records=records,
         references=[json.loads(data[n]) for n in sorted(n for n in data if n.startswith("reference/"))],
         manifest=manifest,
+        files=files,
     )
 
 
@@ -136,7 +160,8 @@ def renamed(b: Bundle, new_name: str) -> Bundle:
     """The bundle as a copy under another experiment name (import as a copy)."""
     exp = {**b.experiment, "experiment_name": new_name}
     refs = [{**r, "experiment": new_name} if r.get("experiment") == b.name else r for r in b.references]
-    return Bundle(experiment=exp, plots=b.plots, records=b.records, references=refs, manifest=b.manifest)
+    return Bundle(experiment=exp, plots=b.plots, records=b.records, references=refs, manifest=b.manifest,
+                  files=b.files)
 
 
 def plot_key(p: dict) -> tuple:
@@ -171,6 +196,7 @@ class Existing:
     plots: set = field(default_factory=set)         # plot_key tuples
     record_groups: set = field(default_factory=set)  # GROUP_KEY tuples
     references: set = field(default_factory=set)     # reference names in this experiment
+    files: set = field(default_factory=set)          # storage paths of the bundle's files already here
 
 
 def plan(b: Bundle, have: Existing) -> dict:
@@ -204,7 +230,13 @@ def plan(b: Bundle, have: Existing) -> dict:
         },
         "references": {"new": len(refs_new), "already": len(b.references) - len(refs_new), "new_names": refs_new[:20]},
     }
-    out["nothing_new"] = not any(out[k]["new"] for k in
-                                 ("seasons", "sites", "populations", "accessions", "traits", "plots", "records", "references")) \
-        and have.experiment
+    keys = ["seasons", "sites", "populations", "accessions", "traits", "plots", "records", "references"]
+    if b.files:
+        from gemini.bundles.files import destination
+        new = [f for f in b.files if destination(f["name"], b.name) not in have.files]
+        out["files"] = {"new": len(new), "already": len(b.files) - len(new),
+                        "bytes_new": int(sum(f.get("bytes") or 0 for f in new))}
+        out["images"] = {k: v for k, v in (b.manifest.get("images") or {}).items() if k in ("size", "max_px")}
+        keys.append("files")
+    out["nothing_new"] = not any(out[k]["new"] for k in keys) and have.experiment
     return out
