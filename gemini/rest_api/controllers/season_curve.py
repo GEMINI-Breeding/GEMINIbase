@@ -166,7 +166,9 @@ def _outputs(req: SeasonCurveRequest) -> list[tuple[str, str, str]]:
     out = []
     if req.curve:
         out += [(p.key, "param", p.unit) for p in sc.CURVES[req.curve].params]
-    out += [(k, "readout", v[2]) for k, v in sc.READOUTS.items()]
+    # A curve that only rises peaks at the last flight: its peak time and end say nothing.
+    skip = {"peak_time", "end"} if req.curve and sc.CURVES[req.curve].family == "cumulative" else set()
+    out += [(k, "readout", v[2]) for k, v in sc.READOUTS.items() if k not in skip]
     if req.outputs:
         out = [o for o in out if o[0] in req.outputs]
     return out
