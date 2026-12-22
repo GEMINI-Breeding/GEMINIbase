@@ -28,6 +28,8 @@ reference's plot_id against the plot number, else (row, column).
 
 from __future__ import annotations
 
+import re
+
 from datetime import date
 from typing import Iterable, Literal, Optional
 
@@ -275,3 +277,57 @@ def reference_from_trait(wide: pd.DataFrame, ref_trait: str) -> list[tuple[Optio
     if len(days) == 1:
         return [(None, plots(rows))]
     return [(d, plots(rows[rows["_d"] == d])) for d in days]
+
+
+# --- where a trait comes from, and calibrated copies ---------------------
+
+# Record sources written by the pipelines that measure from images (record_info.source).
+IMAGE_SOURCES = ("LOCATE_PLANTS", "EXTRACT_TRAITS", "PLOT_FRAMES", "CANOPY_AIR", "AGENT", "INFERENCE")
+CALIBRATED_SOURCE = "CALIBRATED"
+
+
+def trait_origin(trait_info: Optional[dict], sources: Optional[list], from_sheet: bool) -> str:
+    """Where a trait's values come from: "calibrated" (a calibrated copy),
+    "images" (measured from images by a pipeline or model), "field" (a field
+    sheet or hand measurement), or "unknown". ``sources`` are the distinct
+    record_info.source values of its records; ``from_sheet`` whether any of
+    its records came from an uploaded sheet."""
+    info = trait_info or {}
+    if info.get("calibrated_from") or CALIBRATED_SOURCE in (sources or []):
+        return "calibrated"
+    if from_sheet or info.get("date_scope"):
+        return "field"
+    if sources:
+        return "images"
+    return "unknown"
+
+
+def calibrated_name(trait: str, reference: str) -> str:
+    return f"{trait} · calibrated to {reference}"
+
+
+def calibrated_values(values: pd.Series, intercept: float, slope: float) -> pd.Series:
+    """The calibration line applied: what the field measurement would read."""
+    return intercept + slope * values.astype(float)
+
+
+_UNIT = re.compile(r"^[a-z\u00b0%]{0,4}/[a-z0-9]{1,4}$", re.I)
+
+
+def split_model(name: str) -> Optional[tuple[str, str]]:
+    """``(base, model)`` for a model's trait, "flower count (Cowpea flower
+    (classifier))" -> ("flower count", "Cowpea flower (classifier)"); None for
+    other traits and for a unit in parentheses ("yield (bu/ac)"). The same
+    rule as the app's splitTrait."""
+    if not name.endswith(")"):
+        return None
+    depth = 0
+    for i in range(len(name) - 1, -1, -1):
+        if name[i] == ")":
+            depth += 1
+        elif name[i] == "(":
+            depth -= 1
+            if depth == 0:
+                base, model = name[:i].strip(), name[i + 1:-1].strip()
+                return (base, model) if base and model and not _UNIT.match(model) else None
+    return None

@@ -1643,6 +1643,154 @@ _CATALOG_SQL = text(
 )
 
 
+# Per trait: its record sources and whether any record came from a sheet.
+# Over the heap IMMV (name and JSON columns only), like the catalog.
+_TRAIT_SOURCES_SQL = text(
+    """
+    SELECT trait_name,
+           array_remove(array_agg(DISTINCT record_info->>'source'), NULL) AS sources,
+           bool_or(record_info ? 'sheet' OR record_info ? 'source_column') AS from_sheet
+      FROM gemini.trait_records_immv
+     GROUP BY trait_name
+    """
+)
+_STATUS_CACHE: dict = {"at": 0.0, "value": None}
+
+
+def _trait_status() -> list[dict]:
+    import json
+    import time
+
+    from gemini.rest_api.controllers.trait_check import trait_origin
+
+    if _STATUS_CACHE["value"] is not None and time.time() - _STATUS_CACHE["at"] < 30:
+        return _STATUS_CACHE["value"]
+    with db_engine.get_session() as session:
+        found = {r["trait_name"]: r for r in session.execute(_TRAIT_SOURCES_SQL).mappings().all()}
+        traits = session.execute(text("SELECT trait_name, trait_info FROM gemini.traits")).mappings().all()
+    out = []
+    for t in traits:
+        info = t["trait_info"]
+        if isinstance(info, str):
+            try:
+                info = json.loads(info)
+            except ValueError:
+                info = {}
+        info = info or {}
+        r = found.get(t["trait_name"])
+        sources = list(r["sources"] or []) if r else []
+        out.append({
+            "trait_name": t["trait_name"],
+            "origin": trait_origin(info, sources, bool(r and r["from_sheet"])),
+            "has_records": r is not None,
+            "field_check": info.get("field_check"),
+            "calibrated_from": info.get("calibrated_from"),
+            "calibration": info.get("calibration"),
+        })
+    _STATUS_CACHE.update(at=time.time(), value=out)
+    return out
+
+
+# Below this held-out R², a calibrated copy is refused unless forced.
+MIN_CALIBRATION_R2 = 0.3
+
+
+class _Conflict(Exception):
+    pass
+
+
+def _save_calibrated_copy(req, name: Optional[str], cal: dict, ref: dict, ref_name: str, result: dict) -> dict:
+    """Write the copy (see MultiVariateAnalysisController.calibrated_copy)."""
+    import json
+
+    from gemini.api.enums import GEMINITraitLevel
+    from gemini.api.experiment import Experiment
+    from gemini.api.trait import Trait
+    from gemini.rest_api.controllers.trait_check import CALIBRATED_SOURCE, calibrated_name, calibrated_values
+
+    new = (name or "").strip() or calibrated_name(req.trait_name, ref_name)
+    if Trait.get(trait_name=new) is not None:
+        raise _Conflict(f"A trait named {new} exists already: give the copy another name.")
+    records = TraitRecord.filter(trait_names=[req.trait_name], experiment_names=req.experiment_names,
+                                 season_names=req.season_names, site_names=req.site_names)
+    rows = []
+    for r in records:
+        pop = getattr(r, "population_name", None) or (r.record_info or {}).get("population")
+        if req.populations and pop not in req.populations:
+            continue
+        if r.trait_value is None:
+            continue
+        rows.append({"experiment": r.experiment_name, "season": r.season_name, "site": r.site_name,
+                     "population": pop, "date": r.collection_date, "timestamp": r.timestamp,
+                     "plot_number": r.plot_number, "row": r.plot_row_number, "col": r.plot_column_number,
+                     "accession": r.accession_name, "value": float(r.trait_value), "info": r.record_info or {}})
+    if not rows:
+        raise ValueError("no records of the trait in this scope")
+    df = pd.DataFrame(rows)
+    df["calibrated"] = calibrated_values(df["value"], float(cal["intercept"]), float(cal["slope"]))
+    source = Trait.get(trait_name=req.trait_name)
+    units = None
+    if ref.get("trait"):
+        rt = Trait.get(trait_name=ref["trait"])
+        units = getattr(rt, "trait_units", None) if rt else None
+    calibration = {
+        "intercept": cal["intercept"], "slope": cal["slope"], "held_out": cal.get("held_out"),
+        "reference": {k: ref.get(k) for k in ("dataset", "dataset_id", "column", "trait", "date")},
+        "n_pairs": result.get("n_pairs"), "at": datetime.now().isoformat(timespec="seconds"),
+        "scope": {k: getattr(req, k) for k in ("experiment_names", "season_names", "site_names", "populations")},
+    }
+    info = {"calibrated_from": req.trait_name, "calibration": calibration,
+            "field_check": {"status": "calibrated", "at": calibration["at"],
+                            "summary": {"calibrated_from": req.trait_name, "reference": calibration["reference"],
+                                        "held_out": cal.get("held_out")}}}
+    added = 0
+    traits: dict = {}
+    for (exp, season, site, pop, day), part in df.groupby(["experiment", "season", "site", "population", "date"],
+                                                         dropna=False, sort=True):
+        if exp not in traits:
+            e = Experiment.get(experiment_name=exp)
+            t = Trait.get(trait_name=new)
+            if t is None:
+                t = e.create_new_trait(trait_name=new, trait_units=units or getattr(source, "trait_units", None),
+                                       trait_level=GEMINITraitLevel(getattr(source, "trait_level_id", None) or 0),
+                                       trait_metrics={}, trait_info=info)
+            elif e is not None:
+                e.associate_trait(trait_name=new)
+            traits[exp] = t
+        t = traits[exp]
+        ok, ids = t.insert_records(
+            timestamps=[ts if ts is not None else datetime.combine(day, datetime.min.time()) for ts in part["timestamp"]],
+            collection_date=day,
+            trait_values=[float(v) for v in part["calibrated"]],
+            dataset_name=f"{CALIBRATED_SOURCE} · {new} · {season}/{site}/{pop or '-'} · {day}",
+            experiment_name=exp, season_name=season, site_name=site,
+            plot_numbers=[None if v in ("", None) else str(v) for v in part["plot_number"]],
+            plot_row_numbers=[None if pd.isna(v) else int(v) for v in part["row"]],
+            plot_column_numbers=[None if pd.isna(v) else int(v) for v in part["col"]],
+            accession_names=[v or None for v in part["accession"]],
+            population_name=None if pop is None or (isinstance(pop, float) and pd.isna(pop)) else pop,
+            record_info=[{**{k: v for k, v in i.items() if k != "source"}, "source": CALIBRATED_SOURCE,
+                          "calibrated_from": req.trait_name, "raw_value": raw}
+                         for i, raw in zip(part["info"], part["value"])],
+        )
+        if not ok:
+            raise RuntimeError(f"could not add the calibrated records of {day}")
+        added += len(ids)
+    status = {"status": "calibrated", "summary": {"copy": new, "reference": calibration["reference"],
+                                                  "intercept": cal["intercept"], "slope": cal["slope"],
+                                                  "held_out": cal.get("held_out"), "overall": result.get("overall")},
+              "at": calibration["at"]}
+    with db_engine.get_session() as session:
+        session.execute(text("UPDATE gemini.traits SET trait_info = COALESCE(trait_info, '{}'::jsonb) || "
+                             "jsonb_build_object('field_check', CAST(:v AS jsonb)) WHERE trait_name = :n"),
+                        {"v": json.dumps(status), "n": req.trait_name})
+        session.commit()
+    _STATUS_CACHE["value"] = None
+    return {"trait_name": new, "calibrated_from": req.trait_name, "records": added,
+            "intercept": cal["intercept"], "slope": cal["slope"], "held_out": cal.get("held_out"),
+            "units": units or getattr(source, "trait_units", None)}
+
+
 def _catalog() -> List[CatalogEntry]:
     with db_engine.get_session() as session:
         rows = session.execute(_CATALOG_SQL).mappings().all()
@@ -2322,6 +2470,94 @@ class MultiVariateAnalysisController(Controller):
         })
         return Response(content=out, status_code=200)
 
+    @get(path="/trait_status", sync_to_thread=True)
+    def trait_status(self) -> Response:
+        """Each trait's origin (images, field, calibrated, unknown) and saved
+        field-check state, for the badges wherever traits are picked."""
+        try:
+            return Response(content=_trait_status(), status_code=200)
+        except Exception as e:
+            logger.exception("trait_status failed")
+            return Response(content=RESTAPIError(error=str(e), error_description="Failed to read the traits' status."),
+                            status_code=500)
+
+    @post(path="/model_label", sync_to_thread=True)
+    def model_label(self, data: "ModelLabelRequest") -> Response:
+        """A readable name for a model, shown wherever its traits are listed
+        ("flower count (Cowpea flower (classifier))" reads as "flower count
+        (Flower detector + classifier)"). Stored in each of the model's traits'
+        trait_info.model_label; the trait names, their records and CSV columns
+        keep the stored name. An empty label goes back to the stored one."""
+        from sqlalchemy import text
+        from gemini.db.core.base import db_engine
+        from gemini.rest_api.controllers.trait_check import split_model
+        try:
+            model = data.model.strip()
+            label = (data.label or "").strip()
+            with db_engine.get_session() as session:
+                rows = session.execute(text("SELECT id, trait_name FROM gemini.traits")).all()
+                ids = [str(r[0]) for r in rows if (split_model(r[1] or "") or ("", None))[1] == model]
+                if not ids:
+                    return Response(content=RESTAPIError(
+                        error="no_such_model",
+                        error_description=f"No trait was measured by a model named {model!r}."),
+                        status_code=404)
+                for i in ids:
+                    if label and label != model:
+                        session.execute(text(
+                            "UPDATE gemini.traits SET trait_info = COALESCE(trait_info, '{}'::jsonb) || "
+                            "jsonb_build_object('model_label', CAST(:v AS text)) WHERE id = CAST(:i AS uuid)"),
+                            {"v": label, "i": i})
+                    else:
+                        session.execute(text(
+                            "UPDATE gemini.traits SET trait_info = trait_info - 'model_label' "
+                            "WHERE id = CAST(:i AS uuid)"), {"i": i})
+            _STATUS_CACHE["value"] = None
+            return Response(content={"model": model, "label": label or None, "traits": len(ids)}, status_code=200)
+        except Exception as e:
+            logger.exception("model_label failed")
+            return Response(content=RESTAPIError(error=str(e), error_description="Failed to rename the model."),
+                            status_code=500)
+
+    @post(path="/trait_check/calibrated_copy", sync_to_thread=True)
+    def calibrated_copy(self, data: "CalibratedCopyRequest") -> Response:
+        """A new trait holding the calibration line applied to every record of
+        the trait in scope; the trait itself is marked "calibrated". Only adds
+        records: the original's are left as they are."""
+        try:
+            req = data.check.model_copy(update={"mode": "same"})
+            # The route handler's own function (the decorated name is a handler object).
+            res = type(self).trait_check.fn(self, req)
+            out = res.content if isinstance(res.content, dict) else None
+            if res.status_code != 200 or out is None:
+                return res
+            cal = out.get("calibration")
+            if out.get("status") != "ok" or not cal:
+                return Response(content=RESTAPIError(
+                    error="no_calibration",
+                    error_description="Too few plots pair with the field measurement to fit a calibration."),
+                    status_code=400)
+            held = cal.get("held_out") or {}
+            r2 = held.get("r2")
+            if not data.force and (r2 is None or r2 < MIN_CALIBRATION_R2):
+                return Response(content=RESTAPIError(
+                    error="poor_calibration",
+                    error_description=(
+                        "The calibration line predicts the field values poorly on the plots and dates it was not fitted on"
+                        + (f" (held-out R² {r2:.2f})" if r2 is not None else "")
+                        + ": a calibrated copy would look like field values without being them. "
+                          "Check that the reference measures the same thing.")),
+                    status_code=400)
+            ref = out.get("reference") or {}
+            ref_name = str(ref.get("trait") or ref.get("column") or "field data")
+            return Response(content=_save_calibrated_copy(req, data.name, cal, ref, ref_name, out), status_code=200)
+        except _Conflict as e:
+            return Response(content=RESTAPIError(error="exists", error_description=str(e)), status_code=409)
+        except Exception as e:
+            logger.exception("calibrated_copy failed")
+            return Response(content=RESTAPIError(error=str(e), error_description="Failed to save the calibrated copy."),
+                            status_code=500)
+
     @post(path="/trait_check/status", sync_to_thread=True)
     def trait_check_status(self, data: "TraitCheckStatus") -> Response:
         """Save a trait's field-check state in traits.trait_info.field_check
@@ -2353,6 +2589,7 @@ class MultiVariateAnalysisController(Controller):
                     ),
                     status_code=404,
                 )
+            _STATUS_CACHE["value"] = None
             return Response(content={"trait_name": data.trait_name, **value}, status_code=200)
         except Exception as e:
             logger.exception("trait_check_status failed")
@@ -2393,3 +2630,22 @@ class TraitCheckStatus(RESTAPIBase):
     trait_name: str
     status: Literal["checked", "calibrated", "acknowledged"]
     summary: Optional[dict] = None
+
+
+class CalibratedCopyRequest(RESTAPIBase):
+    """Save a calibrated copy: the field check run again in "same" mode, and
+    its calibration line applied to every record of the trait in scope, as a
+    new trait (``name``, or "<trait> · calibrated to <reference>")."""
+
+    check: TraitCheckRequest
+    name: Optional[str] = None
+    # Save even when the line predicts poorly on what it was not fitted on.
+    force: bool = False
+
+
+class ModelLabelRequest(RESTAPIBase):
+    """Rename a model for display: ``model`` is the name in its traits'
+    parentheses, ``label`` the readable name (empty to undo)."""
+
+    model: str
+    label: Optional[str] = None

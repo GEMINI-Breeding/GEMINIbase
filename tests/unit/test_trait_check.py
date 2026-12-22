@@ -4,6 +4,7 @@ from datetime import date
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from gemini.rest_api.controllers.trait_check import check, pair_records
 
@@ -142,3 +143,41 @@ def test_trait_recorded_on_several_dates_pairs_date_by_date():
     groups = reference_from_trait(pd.DataFrame(rows), "hand")
     assert [str(d) for d, _ in groups] == ["2026-08-10", "2026-08-31"]
     assert reference_from_trait(pd.DataFrame(rows), "missing") == []
+
+
+# --- origin and calibrated copies ----------------------------------------
+
+from gemini.rest_api.controllers.trait_check import calibrated_name, calibrated_values, trait_origin
+
+
+@pytest.mark.parametrize("info,sources,sheet,want", [
+    ({}, ["LOCATE_PLANTS"], False, "images"),
+    ({}, ["EXTRACT_TRAITS", "PLOT_FRAMES"], False, "images"),
+    ({}, [], True, "field"),
+    ({"date_scope": "season"}, [], False, "field"),
+    ({"date_scope": "season"}, ["LOCATE_PLANTS"], False, "field"),
+    ({"calibrated_from": "pod count"}, ["CALIBRATED"], False, "calibrated"),
+    ({}, ["CALIBRATED"], False, "calibrated"),
+    ({}, [], False, "unknown"),
+    (None, None, False, "unknown"),
+])
+def test_trait_origin(info, sources, sheet, want):
+    assert trait_origin(info, sources, sheet) == want
+
+
+def test_calibrated_copy_name_and_values():
+    assert calibrated_name("pod count (v2)", "Yield") == "pod count (v2) · calibrated to Yield"
+    out = calibrated_values(pd.Series([0, 10, 20]), 1.5, 2.0)
+    assert out.tolist() == [1.5, 21.5, 41.5]
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("flower count (Cowpea flower (classifier))", ("flower count", "Cowpea flower (classifier)")),
+    ("pod count (gdino-pod)", ("pod count", "gdino-pod")),
+    ("yield (bu/ac)", None),
+    ("canopy cover", None),
+    ("(odd)", None),
+])
+def test_split_model(name, expected):
+    from gemini.rest_api.controllers.trait_check import split_model
+    assert split_model(name) == expected
