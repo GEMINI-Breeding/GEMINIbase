@@ -38,6 +38,7 @@ from gemini.rest_api.controllers.kit_rename import KitRenameController
 from gemini.rest_api.controllers.migrate_dataset_paths import MigrateDatasetPathsController
 from gemini.rest_api.controllers.multivariate_analysis import MultiVariateAnalysisController
 from gemini.rest_api.controllers.process_state import ProcessStateController
+from gemini.rest_api.controllers.season_curve import SeasonCurveController
 
 controllers = {
     "populations": PopulationController,
@@ -80,5 +81,6 @@ controllers = {
     "kit_rename": KitRenameController,
     "multivariate_analysis": MultiVariateAnalysisController,
     "process_state": ProcessStateController,
+    "season_curves": SeasonCurveController,
 }
 
