@@ -56,6 +56,10 @@ class SeasonCurveRequest(RESTAPIBase):
     save: bool = False
     replace: bool = False
     outputs: Optional[List[str]] = None    # parameter / readout keys to save; default all
+    # Field measurements to draw over the curves (dated: hand counts on some days).
+    reference_trait: Optional[str] = None
+    reference_dataset_ids: Optional[List[str]] = None
+    reference_column: Optional[str] = None
 
 
 class PlantingDateRequest(RESTAPIBase):
@@ -108,6 +112,108 @@ def _plot_label(r) -> str:
     return f"r{r['plot_row_number']}c{r['plot_column_number']}"
 
 
+def _reference(req: SeasonCurveRequest) -> tuple[dict, list[str]]:
+    """Dated field values by plot key: {key: [(date, value)]}, and notes on what was left out."""
+    from gemini.rest_api.controllers.trait_check import _key_id, _key_rc, _num
+
+    by: dict[str, list] = {}
+    notes: list[str] = []
+
+    def add(pid, row, col, d, v):
+        v = _num(v)
+        if v is None or d is None:
+            return
+        for k in {_key_id(pid), _key_rc(row, col)} - {None}:
+            by.setdefault(k, []).append((d, v))
+
+    if req.reference_trait:
+        from gemini.rest_api.controllers.multivariate_analysis import MultivariateRequest, _fetch_long
+        mreq = MultivariateRequest(trait_names=[req.reference_trait], experiment_names=req.experiment_names,
+                                   season_names=req.season_names, site_names=req.site_names, populations=req.populations)
+        df, _ = _fetch_long(mreq)
+        if not df.empty:
+            days = set(pd.to_datetime(df["collection_date"]).dt.date.dropna())
+            if len(days) <= 1:
+                notes.append(f"{req.reference_trait} was recorded once (a season measurement): check the saved "
+                             "curve traits against it instead")
+            else:
+                for _, r in df.iterrows():
+                    d = pd.to_datetime(r["collection_date"]).date() if r["collection_date"] is not None else None
+                    add(r["plot_number"], r["plot_row_number"], r["plot_column_number"], d, r["trait_value"])
+    if req.reference_dataset_ids and req.reference_column:
+        from gemini.api.reference_data import ReferenceDataset
+        for i in req.reference_dataset_ids:
+            ds = ReferenceDataset.get_by_id(id=i)
+            if ds is None:
+                notes.append(f"reference dataset {i} not found")
+                continue
+            if not ds.dataset_date:
+                notes.append(f"{ds.name} has no date (a season measurement): check the saved curve traits against it")
+                continue
+            for p in ds.get_plots():
+                add(p.get("plot_id"), p.get("plot_row"), p.get("plot_column"), ds.dataset_date,
+                    (p.get("traits") or {}).get(req.reference_column))
+    for k in by:
+        by[k] = sorted(set(by[k]))
+    return by, notes
+
+
+def _curve_at(p: dict, curve: Optional[str], t: float) -> Optional[float]:
+    """The plot's drawn curve at day t: the fit, else (no curve chosen) the smoothed or measured
+    points joined. A plot the chosen curve could not fit has none."""
+    if curve:
+        if not (p.get("ok") and p.get("params")):
+            return None
+        v = float(sc.CURVES[curve].f(np.asarray([t], float), *p["params"].values())[0])
+        return v if np.isfinite(v) else None
+    pts = p.get("smoothed") or p.get("points")
+    if not pts:
+        return None
+    a = np.asarray(pts, float)
+    if t < a[0, 0] - 3 or t > a[-1, 0] + 3:  # no reading far outside the flights
+        return None
+    return float(np.interp(t, a[:, 0], a[:, 1]))
+
+
+def _attach_reference(req: SeasonCurveRequest, plots: list, origins: dict) -> dict:
+    from gemini.rest_api.controllers.trait_check import _key_id, _key_rc
+
+    ref, notes = _reference(req)
+    if not ref:
+        return {"dates": [], "notes": notes or ["no dated field values matched these plots"]}
+    per_date: dict[str, list] = {}
+    unfitted = 0
+    for p in plots:
+        hits = ref.get(_key_id(p.get("plot_number"))) or ref.get(_key_rc(p.get("row"), p.get("col"))) or []
+        if not hits:
+            continue
+        origin = origins[(p["experiment"], p["season"], p["site"])]
+        pts, res = [], []
+        for d, v in hits:
+            t = float((d - origin).days)
+            pts.append([t, v])
+            c = _curve_at(p, req.curve, t)
+            if c is not None:
+                res.append([t, v - c])
+                per_date.setdefault(d.isoformat(), []).append((v, c))
+        p["reference"] = pts
+        p["reference_residuals"] = res
+        unfitted += bool(req.curve and not (p.get("ok") and p.get("params")))
+    if unfitted:
+        notes.append(f"{unfitted} plots with field values have no fitted curve and are left out of the comparison")
+    dates = []
+    for d, vc in sorted(per_date.items()):
+        v = np.asarray([a for a, _ in vc])
+        c = np.asarray([b for _, b in vc])
+        r = float(np.corrcoef(v, c)[0, 1]) if len(v) > 2 and v.std() > 0 and c.std() > 0 else None
+        dates.append({"date": d, "plots": len(v), "field_minus_curve": float((v - c).mean()),
+                      "mean_abs_diff": float(np.abs(v - c).mean()), "r": r,
+                      "field_mean": float(v.mean()), "curve_mean": float(c.mean())})
+    against = "curve" if req.curve else ("smoothed" if req.smoother != "none" else "points")
+    return {"trait": req.reference_trait, "column": req.reference_column, "dates": dates, "notes": notes,
+            "against": against}
+
+
 def fit_scope(req: SeasonCurveRequest) -> dict:
     if req.curve and req.curve not in sc.CURVES:
         raise ValueError(f"no curve called {req.curve}")
@@ -118,11 +224,13 @@ def fit_scope(req: SeasonCurveRequest) -> dict:
         raise ValueError("no dated records of this trait in the scope")
     kw = dict(smoother=req.smoother, width=req.width, span=req.span, curve=req.curve, onset_share=req.onset_share)
     plots, genotypes, origins = [], [], []
+    origin_of: dict = {}
     env_keys = ["experiment_name", "season_name", "site_name"]
     n_plots = 0
     for (exp, season, site), env in df.groupby(env_keys, dropna=False, sort=True):
         planting = req.planting_date or planting_date_for(exp, season, site)
         dates = sorted(env["collection_date"].unique())
+        origin_of[(exp, season, site)] = planting or dates[0]
         x = dict(zip(dates, sc.day_numbers(dates, planting)))
         origins.append({"experiment": exp, "season": season, "site": site,
                         "planting_date": planting.isoformat() if planting else None,
@@ -149,12 +257,14 @@ def fit_scope(req: SeasonCurveRequest) -> dict:
             r = sc.model_series(s.index.tolist(), s.tolist(), **kw)
             genotypes.append({"experiment": exp, "season": season, "site": site, "accession": acc,
                               "points": [[float(a), float(b)] for a, b in s.items()], **r})
+    reference = (_attach_reference(req, plots, origin_of)
+                 if req.reference_trait or (req.reference_dataset_ids and req.reference_column) else None)
     ok = [p for p in plots if p["ok"]]
     r2 = [p["quality"].get("r2") for p in ok if p["quality"].get("r2") is not None]
     flagged = [p["plot"] for p in plots if not p["ok"] or p.get("message")]
     return {"trait_name": req.trait_name, "curve": sc.CURVES[req.curve].describe() if req.curve else None,
             "smoother": req.smoother, "width": req.width, "span": req.span, "onset_share": req.onset_share,
-            "environments": origins, "plots": plots, "genotypes": genotypes,
+            "environments": origins, "plots": plots, "genotypes": genotypes, "reference": reference,
             "summary": {"plots": len(plots), "fitted": len(ok), "flagged": len(flagged),
                         "median_r2": float(np.median(r2)) if r2 else None,
                         "median_held_out_rmse": (float(np.median(h)) if (h := [p["held_out_rmse"] for p in ok
