@@ -242,15 +242,17 @@ def pin_plot(mosaic_png: Path, frames: Sequence[tuple[Path, float, float]], out_
 
     from .georef import pick_utm_epsg
 
-    if len(frames) < 2:
+    # A frame without a GPS fix can't be a tie. The others stay the same: every 2nd one and both ends.
+    fix = [i for i, f in enumerate(frames) if np.isfinite(f[1:]).all()]
+    if len(fix) < 2:
         return None
-    lat0 = float(np.mean([f[1] for f in frames]))
-    lon0 = float(np.mean([f[2] for f in frames]))
+    sub = sorted({*range(0, len(frames), every), fix[0], fix[-1]} & set(fix))
+    if own is not None and not np.isfinite([own[i] for i in sub]).all():
+        own = None
+    lat0 = float(np.mean([frames[i][1] for i in fix]))
+    lon0 = float(np.mean([frames[i][2] for i in fix]))
     epsg = pick_utm_epsg(lon0, lat0)
     tr = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-    sub = list(range(0, len(frames), every))
-    if sub[-1] != len(frames) - 1:
-        sub.append(len(frames) - 1)
     pts = [(frames[i][0], *tr.transform(frames[i][2], frames[i][1])) for i in sub]
     found = find_ties(Path(mosaic_png), pts)
     ties = monotonic_ties(found)

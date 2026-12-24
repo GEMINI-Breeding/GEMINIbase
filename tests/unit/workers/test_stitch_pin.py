@@ -158,6 +158,35 @@ def test_own_positions_change_nothing_on_an_uncorrected_track(tmp_path):
         assert ra.transform == rb.transform and (ra.read() == rb.read()).all()
 
 
+def test_a_frame_without_gps_is_left_out(tmp_path):
+    # One photo without a fix must not cost the plot its placement, or its true width.
+    _, frames, mp, _ = setup(tmp_path)
+    nan = float("nan")
+    lat0 = frames[0][1]
+    own = [f[1:] for f in frames]
+    short = [(p, lat0 + 0.83 * (lat - lat0), lon) for p, lat, lon in frames]
+    short[3], own[3] = (short[3][0], nan, nan), (nan, nan)
+    info = pin.pin_plot(mp, short, tmp_path / "a.tif", own=own, every=1)
+    assert info and info["tie_frames"] >= 5
+    assert info["across_scale"] == pytest.approx(1 / 0.83, abs=0.01)
+    # No own position for a frame that is placed: the width can't be trusted to it.
+    own[5] = (nan, nan)
+    assert pin.pin_plot(mp, short, tmp_path / "b.tif", own=own, every=1)["across_scale"] == 1.0
+    assert pin.pin_plot(mp, [(p, nan, nan) for p, _, _ in frames], tmp_path / "c.tif") is None
+
+
+def test_a_frame_without_gps_does_not_change_which_others_are_used(tmp_path, monkeypatch):
+    # Swapping the rest for their neighbours moves a plot that the stitch smeared by a metre.
+    _, frames, mp, _ = setup(tmp_path)
+    used, real = [], pin.find_ties
+    monkeypatch.setattr(pin, "find_ties", lambda m, pts: used.append([p for p, *_ in pts]) or real(m, pts))
+    pin.pin_plot(mp, frames, tmp_path / "all.tif")
+    nan = float("nan")
+    gap = [(p, nan, nan) if i == 2 else (p, la, lo) for i, (p, la, lo) in enumerate(frames)]
+    pin.pin_plot(mp, gap, tmp_path / "gap.tif")
+    assert used[1] == [p for p in used[0] if p != frames[2][0]]
+
+
 def test_tie_out_of_order_along_the_row_is_dropped():
     # (u, v, x, y, mirrored, extent): frames 2 m apart along x, at 1000 px per m in the mosaic;
     # the 4th matched a look-alike stretch 1.5 m back.
