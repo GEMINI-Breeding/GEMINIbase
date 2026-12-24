@@ -128,6 +128,36 @@ def test_geotiff_corners_are_the_plot_outline(tmp_path):
     assert abs(min(ys) - y0) < 0.03 and abs(max(ys) - y1) < 0.03
 
 
+def test_track_corrected_onto_a_short_map_keeps_the_plot_width(tmp_path):
+    # The drone map is 17% short along the row, and the track was corrected onto it: the plot
+    # takes the map's length but keeps its true width, which the rover's own GPS gives.
+    g, frames, mp, origin = setup(tmp_path)
+    lat0 = frames[0][1]
+    short = [(p, lat0 + 0.83 * (lat - lat0), lon) for p, lat, lon in frames]
+    size = {}
+    for name, own in (("without", None), ("with", [f[1:] for f in frames])):
+        info = pin.pin_plot(mp, short, tmp_path / f"{name}.tif", own=own, every=3)
+        with rasterio.open(tmp_path / f"{name}.tif") as src:
+            t, w, h = src.transform, src.width, src.height
+        c = [np.array(t @ q) for q in ((0, 0), (w, 0), (0, h), (w / 2, h / 2))]
+        size[name] = math.dist(c[0], c[1]), math.dist(c[0], c[2]), c[3]
+        assert info["across_scale"] == pytest.approx(1 / 0.83 if own else 1.0, abs=0.01)
+    length, width = (g.shape[0] - 400) * MPP, 360 * MPP
+    assert size["without"][1] == pytest.approx(0.83 * width, abs=0.01)  # what own is for
+    assert size["with"][1] == pytest.approx(width, abs=0.01)
+    assert size["with"][0] == pytest.approx(0.83 * length, abs=0.05)
+    assert np.hypot(*(size["with"][2] - size["without"][2])) < 0.01  # and stays where it was
+
+
+def test_own_positions_change_nothing_on_an_uncorrected_track(tmp_path):
+    _, frames, mp, _ = setup(tmp_path)
+    a, b = tmp_path / "a.tif", tmp_path / "b.tif"
+    pin.pin_plot(mp, frames, a, every=3)
+    assert pin.pin_plot(mp, frames, b, own=[f[1:] for f in frames], every=3)["across_scale"] == 1.0
+    with rasterio.open(a) as ra, rasterio.open(b) as rb:
+        assert ra.transform == rb.transform and (ra.read() == rb.read()).all()
+
+
 def test_tie_out_of_order_along_the_row_is_dropped():
     # (u, v, x, y, mirrored, extent): frames 2 m apart along x, at 1000 px per m in the mosaic;
     # the 4th matched a look-alike stretch 1.5 m back.
