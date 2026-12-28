@@ -188,3 +188,8 @@ def test_every_preset_has_feature_quality():
         assert "feature-quality" in names, (
             f"preset {name} is missing feature-quality"
         )
+
+
+def test_quick_keeps_the_map_to_the_cameras():
+    # Stray small reconstructions otherwise stretch the map over kilometres.
+    assert _opt("auto-boundary", QUALITY_PRESETS["Quick (boundaries + raw frames)"]) is True
