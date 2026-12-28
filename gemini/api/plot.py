@@ -26,7 +26,7 @@ from uuid import UUID
 
 from pydantic import Field, AliasChoices
 import logging
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from gemini.api.types import ID
@@ -35,6 +35,14 @@ from gemini.db.core.base import db_engine
 from gemini.db.models.plots import PlotModel
 from gemini.db.models.views.plot_view import PlotViewModel
 from gemini.db.core.plot_number import PlotNumber
+
+# ON CONFLICT value for plot_geometry_info: the new feature, with the stored
+# properties it does not name kept (new values win where both have a key).
+_MERGED_GEOMETRY_INFO = literal_column(
+    "jsonb_set(EXCLUDED.plot_geometry_info, '{properties}', "
+    "COALESCE(plots.plot_geometry_info -> 'properties', '{}'::jsonb) "
+    "|| COALESCE(EXCLUDED.plot_geometry_info -> 'properties', '{}'::jsonb))"
+)
 
 if TYPE_CHECKING:
     from gemini.api.experiment import Experiment
@@ -559,7 +567,11 @@ class Plot(APIBase):
                         "plot_column_number",
                     ],
                     set_={
-                        "plot_geometry_info": stmt.excluded.plot_geometry_info,
+                        # Re-saving boundaries refreshes the geometry and the properties
+                        # the new feature carries, and keeps the ones it does not (the
+                        # field design's treatment and block, written onto the plots,
+                        # are not in a boundary snapshot moved from another date).
+                        "plot_geometry_info": _MERGED_GEOMETRY_INFO,
                         "accession_id": stmt.excluded.accession_id,
                         "population_id": stmt.excluded.population_id,
                     },

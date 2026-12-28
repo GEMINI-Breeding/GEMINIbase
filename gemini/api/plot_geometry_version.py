@@ -67,6 +67,8 @@ def _parse_scope_from_directory(directory: str) -> Optional[dict]:
         "experiment_name": parts[2],
         "site_name": parts[3],
         "population_name": parts[4],
+        # the flight date when the path has one (picks a season that spans years)
+        "date": parts[5] if len(parts) > 5 and len(parts[5]) == 10 and parts[5][4] == "-" else None,
     }
 
 
@@ -119,29 +121,42 @@ def _materialize_plots_from_snapshot(
         # import wizard already auto-creates these idempotently on upload;
         # we mirror that here so an EXTRACT_TRAITS-only run isn't gated on
         # a separate "create season" step in the UI.
+        # A season whose dates cover the flight takes it (a winter crop
+        # spans two calendar years); otherwise the path's year names it.
+        from gemini.season_dates import season_for_date
+
+        try:
+            known = Season.search(experiment_name=scope["experiment_name"]) or []
+        except Exception:
+            known = []
+        # A folder with no date (boundaries kept per population) can still say the flight
+        # date in its snapshot; else the path's year decides, as before.
+        when = scope.get("date") or (state_snapshot or {}).get("date") \
+            or ((state_snapshot or {}).get("source") or {}).get("date")
+        season_name = season_for_date(known, when, scope["year"])
         sea = Season.get(
-            season_name=scope["year"], experiment_name=scope["experiment_name"]
+            season_name=season_name, experiment_name=scope["experiment_name"]
         )
         if sea is None or sea.id is None:
             try:
                 Season.create(
-                    season_name=scope["year"],
+                    season_name=season_name,
                     experiment_name=scope["experiment_name"],
                 )
             except Exception as e:
                 logger.info(
                     f"Plot materialization: failed to auto-create season "
-                    f"{scope['year']!r} for experiment "
+                    f"{season_name!r} for experiment "
                     f"{scope['experiment_name']!r}: {e}; skipping."
                 )
                 return
             sea = Season.get(
-                season_name=scope["year"],
+                season_name=season_name,
                 experiment_name=scope["experiment_name"],
             )
             if sea is None or sea.id is None:
                 logger.info(
-                    f"Plot materialization: season {scope['year']!r} still "
+                    f"Plot materialization: season {season_name!r} still "
                     f"missing after auto-create; skipping."
                 )
                 return
