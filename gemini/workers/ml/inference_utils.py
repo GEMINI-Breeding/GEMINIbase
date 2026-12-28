@@ -784,6 +784,9 @@ def _make_infer_fn(spec: ModelSpec, confidence_threshold: float) -> Callable[[st
     )
 
 
+_timm_models: dict = {}  # weights path -> TimmClassifier, or None for an Ultralytics file
+
+
 def run_classification_on_image(
     image_path: Path | str,
     spec: ModelSpec,
@@ -797,6 +800,15 @@ def run_classification_on_image(
     if spec.task_type != "classification":
         raise InferenceConfigError("run_classification_on_image needs a classification model.")
     if spec.source == "local_weights":
+        from gemini.workers.ml import plot_classifier
+
+        timm_model = _timm_models.get(spec.weights_path)
+        if timm_model is None and spec.weights_path not in _timm_models:
+            bundle = plot_classifier.load_timm(spec.weights_path)
+            timm_model = plot_classifier.TimmClassifier(bundle) if bundle else None
+            _timm_models[spec.weights_path] = timm_model
+        if timm_model is not None:
+            return timm_model.predict(str(image_path), top_k)
         model = _load_local_weights(spec.weights_path, "classification")
         results = model.predict(str(image_path), verbose=False)
         return _ultralytics_results_to_predictions(results[0], "classification", top_k)

@@ -189,3 +189,44 @@ def test_counts_use_the_threshold_but_keep_lower_predictions():
     preds = [{"confidence": 0.9}, {"confidence": 0.2}]
     assert worker.prediction_floor(p) == 0.05 and len(worker.counted(preds, p, "detection")) == 1
     assert worker.prediction_floor({"confidence_threshold": 0.02}) == 0.02
+
+
+def _textured(seed: int = 0, size=(96, 96)):
+    import random as _r
+    rng = _r.Random(seed)
+    im = Image.new("RGB", size, (40, 120, 40))
+    for _ in range(200):
+        x, y = rng.randrange(size[0]), rng.randrange(size[1])
+        im.putpixel((x, y), (230, 200, 240))
+    return im
+
+
+def test_blur_copies_are_training_only_with_the_same_labels(tmp_path: Path):
+    coco, fetch = _dated_coco(tmp_path, ["2026-08-24"] * 6)
+    root = tmp_path / "ds"
+    _, counts = training.build_dataset(coco, fetch, root, "detect", imgsz=640, blur_robust=1,
+                                       quality={"blur_px": 5, "min_scale": 0.4})
+    assert counts["blur_copies"] == counts["tiles_train"]
+    copies = sorted((root / "labels" / "train").glob("*_q*.txt"))
+    assert copies and all(c.read_text() == (c.parent / (c.stem.split("_q")[0] + ".txt")).read_text() for c in copies)
+    assert not list((root / "images" / "val").glob("*_q*.jpg"))
+
+
+def test_quality_variant_is_softer_and_keeps_the_size():
+    import random
+    tile = _textured()
+    out = training.quality_variant(tile, random.Random(2), blur_px=6, min_scale=0.4)
+    assert out.size == tile.size
+    assert training.sharpness(out) < training.sharpness(tile)
+
+
+def test_fit_quality_chooses_more_blur_for_softer_targets():
+    import random
+    from PIL import ImageFilter
+    train = [_textured(i) for i in range(4)]
+    soft = [t.filter(ImageFilter.GaussianBlur(2.5)) for t in train]
+    q = training.fit_quality(train, soft)
+    assert q["measured"] and q["softer_than_labeled"]
+    assert q["blur_px"] > 0 or q["min_scale"] < 1
+    same = training.fit_quality(train, train)
+    assert same["blur_px"] == 0 and same["min_scale"] == 1.0

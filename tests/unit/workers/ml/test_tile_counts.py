@@ -111,3 +111,35 @@ def test_a_subset_of_plots_is_keyed_by_plot_and_counted_apart():
     kw = me._ingest_detection_counts.call_args.kwargs
     assert kw["label"] == "flower v2"
     assert kw["dataset_label"] == "flower v2 · treatment Deficit"
+
+
+def test_a_subset_without_a_label_never_replaces_the_whole_flight():
+    """Run on some plots with no subset_label: its counts still go in their
+    own dataset (named by the plots), never the flight's, whose other plots'
+    counts it would otherwise remove. The same plots give the same name."""
+    labels = []
+    for names in (["plot_KD1_accession_A.png", "plot_KW2_accession_B.png"],
+                  ["plot_KW2_accession_B.png", "plot_KD1_accession_A.png"],
+                  ["plot_KD3_accession_C.png", "plot_KW2_accession_B.png"]):
+        client = MagicMock()
+        spec = SimpleNamespace(display_id="m", source="local", task_type="detection")
+        me = W.MlWorker.__new__(W.MlWorker)
+        me.report_progress = MagicMock()
+        me.is_cancelled = MagicMock(return_value=False)
+        me._ingest_detection_counts = MagicMock(return_value={"records": 2})
+        prefix = "Processed/a/2026-07-23/Drone/RGB/PlotImages/"
+        with patch.object(W, "_get_minio_client", return_value=client), \
+                patch.object(W, "_resolve_model_spec", return_value=spec), \
+                patch.object(W, "_predict", return_value=[]), \
+                patch.object(W, "_run_dataset_name", return_value="ds"):
+            me._locate_plants_batch("job", {
+                "images_prefix": prefix,
+                "image_names": [prefix + n for n in names],
+                "image_subset": True,
+                "count_label": "panicle",
+                "boundaries": {"type": "FeatureCollection", "features": []},
+                "output_predictions_path": "Processed/a/out.json",
+            })
+        labels.append(me._ingest_detection_counts.call_args.kwargs["dataset_label"])
+    assert all(lab.startswith("panicle · 2 plots ") for lab in labels)
+    assert labels[0] == labels[1] != labels[2]
