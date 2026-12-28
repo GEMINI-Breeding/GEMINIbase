@@ -205,6 +205,13 @@ def band_offset_px(mask: List[int], split: str, width: int, height: int) -> floa
     return (top + (height - top - bottom) / 2.0) - height / 2.0
 
 
+def band_along_px(mask: List[int], split: str, width: int, height: int) -> int:
+    """Pixels along the track that one kept frame spans (the mosaic holds the
+    span between the first and last frame centres plus this)."""
+    left, right, top, bottom = (int(v) for v in mask)
+    return (height - top - bottom) if split == "left_right" else (width - left - right)
+
+
 def band_size_px(mask: List[int], split: str, width: int, height: int) -> int:
     """Pixels across the track that the kept band spans."""
     left, right, top, bottom = (int(v) for v in mask)
