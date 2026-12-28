@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Annotated, List, Optional
 
 import pandas as pd
+from pydantic import BaseModel
 from litestar import Response
 from litestar.controller import Controller
 from litestar.enums import RequestEncodingType
@@ -52,6 +53,24 @@ logger = logging.getLogger(__name__)
 
 # Mapping value older upload dialogs send for "don't import this column".
 IGNORE_MAPPING = "__ignore__"
+
+
+class AnalyzedColumnsInput(BaseModel):
+    columns: List[str]
+
+
+def _analyzed_columns(raw: Optional[str], trait_columns: list) -> dict:
+    """The sheet's columns that were also saved as traits, as dataset_info."""
+    if not raw:
+        return {}
+    try:
+        names = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(names, list):
+        return {}
+    kept = [n for n in names if isinstance(n, str) and n in trait_columns]
+    return {"analyzed_columns": kept} if kept else {}
 
 # "No value" spellings in field sheets, beyond pandas' defaults.
 MISSING_TOKENS = {"", "-", ".", "na", "n/a", "nan", "#n/a"}
@@ -352,6 +371,8 @@ class ReferenceDataController(Controller):
         legacy_reference_id: Optional[str] = None,
         sheets: Optional[str] = None,
         header_row: Optional[int] = None,
+        season: Optional[str] = None,
+        analyzed_columns_json: Optional[str] = None,
     ) -> ReferenceDatasetOutput:
         try:
             try:
@@ -435,7 +456,15 @@ class ReferenceDataController(Controller):
                 population=population,
                 dataset_date=dataset_date_parsed,
                 trait_columns=trait_columns,
-                dataset_info=_upload_info(original_object, legacy_reference_id),
+                dataset_info={
+                    **(_upload_info(original_object, legacy_reference_id) or {}),
+                    # The season it was uploaded to: a sheet with no date
+                    # (whole-season values) belongs to that season only.
+                    **({"season": season.strip()} if season and season.strip() else {}),
+                    # Columns also uploaded as traits (Field Measurements
+                    # "Both"): pickers label them "analyzed + check".
+                    **_analyzed_columns(analyzed_columns_json, trait_columns),
+                } or None,
             )
             if dataset is None:
                 error = RESTAPIError(
@@ -514,6 +543,28 @@ class ReferenceDataController(Controller):
                 error_description="An error occurred while retrieving the dataset.",
             )
             return Response(content=error, status_code=500)
+
+    @post(path="/id/{dataset_id:str}/analyzed", sync_to_thread=True)
+    def mark_analyzed(self, dataset_id: str, data: AnalyzedColumnsInput) -> ReferenceDatasetOutput:
+        """Record that some of the sheet's columns were also saved as traits."""
+        dataset = ReferenceDataset.get_by_id(id=dataset_id)
+        if dataset is None:
+            error = RESTAPIError(
+                error="Dataset not found",
+                error_description="The reference dataset was not found.",
+            )
+            return Response(content=error, status_code=404)
+        info = dataset.dataset_info or {}
+        if isinstance(info, str):
+            try:
+                info = json.loads(info)
+            except json.JSONDecodeError:
+                info = {}
+        cols = list(dataset.trait_columns or [])
+        have = list(info.get("analyzed_columns") or [])
+        merged = have + [c for c in data.columns if c in cols and c not in have]
+        updated = dataset.update(dataset_info={**info, "analyzed_columns": merged})
+        return _dataset_to_output(updated or dataset)
 
     @delete(path="/id/{dataset_id:str}", sync_to_thread=True)
     def delete_dataset(self, dataset_id: str) -> None:

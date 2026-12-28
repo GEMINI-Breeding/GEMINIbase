@@ -22,6 +22,17 @@ Input (job parameters):
                     (0-3, default 0): darker and brighter exposure, contrast,
                     white balance, sun glare and shadow, so counts depend less
                     on the light of the day; also widens the color jitter
+    blur_robust     extra copies of each training tile at lower image quality
+                    (0-3, default 0): motion blur, a lower resolution scaled
+                    back up, and stronger JPEG compression, for images softer
+                    than the labeled ones (a higher or faster flight, a phone
+                    camera)
+    blur_px, min_scale  how strong those copies are (defaults 3 px of motion
+                    blur, down to half resolution)
+    quality_from    instead of blur_px / min_scale: storage paths of images
+                    the model will be run on; their sharpness is measured and
+                    the copies are made about as sharp (``quality`` in the
+                    result says what was measured and chosen)
     val_dates       ["2026-08-31", ...]: validate on these dates only (held
                     out from training), to see how the model does on days it
                     has not seen; otherwise a random 20 % of images. Scores
@@ -191,6 +202,77 @@ def light_variant(img, rng: random.Random):
     return Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8))
 
 
+def quality_variant(img, rng: random.Random, blur_px: float = 3.0, min_scale: float = 0.5):
+    """The same tile at lower image quality: motion blur in a random
+    direction, a lower resolution scaled back up, and JPEG compression.
+    Geometry and size are unchanged, so the tile's labels still apply."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    a = np.asarray(img.convert("RGB"), dtype=np.float32)
+    n = int(round(rng.uniform(0.5, 1.0) * max(0.0, blur_px)))
+    if n >= 2:                                                         # motion blur: mean along a line
+        ang = rng.uniform(0, np.pi)
+        acc = np.zeros_like(a)
+        for i in range(n):
+            t = i - (n - 1) / 2
+            dx, dy = int(round(t * np.cos(ang))), int(round(t * np.sin(ang)))
+            acc += np.roll(np.roll(a, dy, axis=0), dx, axis=1)
+        a = acc / n
+    out = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+    f = rng.uniform(min(max(min_scale, 0.1), 1.0), 1.0)
+    if f < 0.97:                                                       # fewer pixels, scaled back up
+        w, h = out.size
+        out = out.resize((max(1, int(w * f)), max(1, int(h * f))), Image.BILINEAR).resize((w, h), Image.BILINEAR)
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=int(rng.uniform(55, 90)))
+    buf.seek(0)
+    return Image.open(buf).convert("RGB")
+
+
+def sharpness(img) -> float:
+    """How sharp an image is: the variance of its Laplacian on gray (higher
+    is sharper). Compares images of one kind of scene, not across scenes."""
+    import numpy as np
+
+    g = np.asarray(img.convert("L"), dtype=np.float32)
+    if g.shape[0] < 3 or g.shape[1] < 3:
+        return 0.0
+    lap = -4 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
+    return float(lap.var())
+
+
+def fit_quality(train_tiles: list, target_images: list, seed: int = 0) -> dict:
+    """blur_px and min_scale that make training tiles about as sharp as the
+    images the model will run on (median sharpness, compared in log)."""
+    import math
+    import statistics
+
+    if not train_tiles or not target_images:
+        return {"blur_px": 3.0, "min_scale": 0.5, "measured": False}
+    target = statistics.median(sharpness(t) for t in target_images)
+    source = statistics.median(sharpness(t) for t in train_tiles)
+    if target >= 0.8 * source:
+        # As sharp as the labeled images: soft copies would only teach blur that is not there.
+        return {"blur_px": 0.0, "min_scale": 1.0, "measured": True, "target_sharpness": round(target, 1),
+                "labeled_sharpness": round(source, 1), "softer_than_labeled": False}
+    best = None
+    for blur in (0.0, 2.0, 3.0, 5.0, 8.0):
+        for scale in (1.0, 0.75, 0.5, 0.35, 0.25):
+            rng = random.Random(seed)
+            # The strongest copy of this setting: what the range reaches down to.
+            got = statistics.median(sharpness(quality_variant(t, rng, blur, scale)) for t in train_tiles)
+            err = abs(math.log((got + 1e-6) / (target + 1e-6)))
+            if best is None or err < best[0]:
+                best = (err, blur, scale, got)
+    _, blur, scale, got = best
+    return {"blur_px": blur, "min_scale": scale, "measured": True, "target_sharpness": round(target, 1),
+            "labeled_sharpness": round(source, 1), "copies_sharpness": round(got, 1),
+            "softer_than_labeled": target < source}
+
+
 def _masked(crop, anns: List[dict], win: Tuple[int, int, int, int]):
     """The tile with its uncertain objects ("ignore" boxes: detections nobody
     has confirmed or rejected) painted over with the tile's mean color, so
@@ -217,9 +299,39 @@ def _masked(crop, anns: List[dict], win: Tuple[int, int, int, int]):
     return out
 
 
+def _quality_from(coco: dict, fetch: Fetch, root: Path, targets: List[str], imgsz: int) -> dict:
+    """fit_quality on a few labeled images and the images the model will run
+    on, each cut to one tile from its centre (the same scale training sees)."""
+    from PIL import Image
+
+    root.mkdir(parents=True, exist_ok=True)
+
+    def tile(path: str, name: str):
+        local = root / name
+        try:
+            fetch(path, str(local))
+            with Image.open(local) as im:
+                im = im.convert("RGB")
+                w, h = im.size
+                s = min(imgsz, w, h)
+                return im.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s)).copy()
+        except Exception:
+            return None
+        finally:
+            local.unlink(missing_ok=True)
+
+    rng = random.Random(0)
+    labeled = [im["file_name"] for im in coco.get("images") or []]
+    rng.shuffle(labeled)
+    train = [t for t in (tile(p, f"s{i}{Path(p).suffix}") for i, p in enumerate(labeled[:12])) if t]
+    target = [t for t in (tile(p, f"t{i}{Path(p).suffix}") for i, p in enumerate(targets)) if t]
+    return fit_quality(train, target)
+
+
 def build_dataset(coco: dict, fetch: Fetch, root: Path, task: str, imgsz: int = 640,
                   val_fraction: float = 0.2, seed: int = 0, light_robust: int = 0,
-                  val_dates: Optional[List[str]] = None) -> Tuple[Path, dict]:
+                  val_dates: Optional[List[str]] = None, blur_robust: int = 0,
+                  quality: Optional[dict] = None) -> Tuple[Path, dict]:
     """Write a YOLO dataset (tiles + labels + data.yaml) from COCO; returns
     the yaml path and counts."""
     from PIL import Image
@@ -253,11 +365,13 @@ def build_dataset(coco: dict, fetch: Fetch, root: Path, task: str, imgsz: int = 
         val_ids = {im["id"] for im in order[:n_val]}
         shared = n_val == 0
     light_robust = max(0, min(int(light_robust or 0), 3))
+    blur_robust = max(0, min(int(blur_robust or 0), 3))
+    quality = dict(quality or {})
 
     src = root / "src"
     src.mkdir(parents=True, exist_ok=True)
     counts = {"images_train": 0, "images_val": 0, "tiles_train": 0, "tiles_val": 0, "objects": 0,
-              "light_copies": 0, "objects_by_source": {}, "images_by_date": {}}
+              "light_copies": 0, "blur_copies": 0, "objects_by_source": {}, "images_by_date": {}}
     val_by_date: Dict[str, List[str]] = {}
     for split in ("train", "val"):
         (root / "images" / split).mkdir(parents=True, exist_ok=True)
@@ -303,6 +417,13 @@ def build_dataset(coco: dict, fetch: Fetch, root: Path, task: str, imgsz: int = 
                             light_variant(crop, rng).save(root / "images" / "train" / f"{stem}_l{k}.jpg", quality=92)
                             (root / "labels" / "train" / f"{stem}_l{k}.txt").write_text("\n".join(lines))
                             counts["light_copies"] += 1
+                        # The same tile softer (blur, fewer pixels, compression), for training only.
+                        for k in range(blur_robust):
+                            quality_variant(crop, rng, float(quality.get("blur_px", 3.0)),
+                                            float(quality.get("min_scale", 0.5))).save(
+                                root / "images" / "train" / f"{stem}_q{k}.jpg", quality=95)
+                            (root / "labels" / "train" / f"{stem}_q{k}.txt").write_text("\n".join(lines))
+                            counts["blur_copies"] += 1
         for split in splits:
             counts[f"images_{split}"] += 1
         local.unlink(missing_ok=True)
@@ -457,10 +578,17 @@ def train(params: dict, fetch: Fetch, upload: Upload, progress: Progress, workdi
     fetch(params["coco_path"], str(coco_local))
     coco = json.loads(coco_local.read_text())
     light = int(params.get("light_robust") or 0)
+    blur = int(params.get("blur_robust") or 0)
     val_dates = [str(d) for d in (params.get("val_dates") or []) if d]
+    quality = {"blur_px": 3.0 if params.get("blur_px") is None else float(params["blur_px"]),
+               "min_scale": 0.5 if params.get("min_scale") is None else float(params["min_scale"])}
+    if blur and params.get("quality_from"):
+        progress(4, {"stage": "measuring how sharp the images to count are"})
+        quality = _quality_from(coco, fetch, workdir / "quality", list(params["quality_from"])[:12], imgsz)
     data_yaml, counts = build_dataset(coco, fetch, workdir / "data", task, imgsz=imgsz,
                                       val_fraction=float(params.get("val_fraction", 0.2)),
-                                      light_robust=light, val_dates=val_dates)
+                                      light_robust=light, val_dates=val_dates,
+                                      blur_robust=blur, quality=quality)
     aug = augmentation(params)
     preset.update(aug)
 
@@ -531,6 +659,7 @@ def train(params: dict, fetch: Fetch, upload: Upload, progress: Progress, workdi
         "parent": params.get("base_weights_path") or None, "base": base_label,
         "version_of": params.get("version_of") or None,
         "light_robust": light, "val_dates": val_dates,
+        **({"blur_robust": blur, "quality": quality} if blur else {}),
         "objects_by_source": counts["objects_by_source"], "images_by_date": counts["images_by_date"],
         "metrics": metrics, "metrics_by_date": by_date, "thresholds": thresholds,
         "coco_path": params.get("coco_path"),
@@ -569,6 +698,8 @@ def train(params: dict, fetch: Fetch, upload: Upload, progress: Progress, workdi
         "objects_by_source": counts["objects_by_source"],
         "images_by_date": counts["images_by_date"],
         "light_copies": counts["light_copies"],
+        "blur_copies": counts.get("blur_copies", 0),
+        **({"blur_robust": lineage["blur_robust"], "quality": lineage["quality"]} if "blur_robust" in lineage else {}),
         "objects_masked": counts.get("objects_masked", 0),
         "results_csv": log_path,
         **{k: counts[k] for k in ("images_train", "images_val", "tiles_train", "tiles_val",

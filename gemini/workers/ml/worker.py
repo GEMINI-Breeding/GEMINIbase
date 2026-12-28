@@ -336,7 +336,8 @@ class MlWorker(BaseWorker):
 
         if parameters.get("kind") in ("crop_features", "crop_refit"):
             return self._crop_loop_job(job_id, parameters)
-        if not parameters.get("coco_path"):
+        is_plot_classifier = parameters.get("kind") == "plot_classifier"
+        if not is_plot_classifier and not parameters.get("coco_path"):
             raise ValueError("TRAIN_MODEL needs coco_path: the labelled set as COCO JSON in storage.")
         client = _get_minio_client()
 
@@ -351,6 +352,11 @@ class MlWorker(BaseWorker):
 
         workdir = Path(tempfile.mkdtemp(prefix="gemi-train-"))
         try:
+            if is_plot_classifier:
+                from gemini.workers.ml import plot_classifier
+
+                return plot_classifier.train(parameters, fetch, upload, progress, workdir,
+                                             base_weights=prompted.ensure_weights, job_id=job_id)
             if self._is_crop_classifier_job(client, parameters):
                 from gemini.workers.ml import crop_classifier
 
@@ -494,6 +500,18 @@ class MlWorker(BaseWorker):
                 if re.search(r"\.(png|jpe?g)$", name, re.IGNORECASE):
                     image_names.append(name)
             image_names.sort()
+
+        if subset and not subset_label:
+            # A subset with no label of its own still gets its own dataset:
+            # under the flight's label it would replace the counts of every
+            # plot the subset left out. The same plots get the same label,
+            # so running that subset again replaces only its own counts.
+            import hashlib
+
+            keys = sorted(n.rsplit("/", 1)[-1] for n in image_names)
+            tag = hashlib.sha1("\n".join(keys).encode()).hexdigest()[:6]
+            subset_label = f"{len(keys)} plots {tag}"
+            dataset_label = f"{count_label} · {subset_label}"
 
         if not image_names:
             return {

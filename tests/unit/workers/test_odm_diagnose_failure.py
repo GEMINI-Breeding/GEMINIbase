@@ -273,3 +273,15 @@ def test_texturing_oom_does_not_collide_with_depth_fusion_hint():
     # The depth-fusion message starts with "out-of-memory during
     # depth-map fusion" — must not appear here.
     assert "depth-map fusion" not in detail.lower()
+
+
+def test_a_map_stretched_over_kilometres_is_named_not_texturing():
+    log = [
+        "2026-12-24 WARNING: GPS/GCP data seems to have identical values. Using translation-only alignment.",
+        "Input file size is 88585, 65441",
+        "[INFO]    running fastrasterfilter dsm.tif",
+        "opendm.system.SubprocessException: Child returned 137",
+        "[ERROR]   Whoops! You ran out of memory!",
+    ]
+    msg = _diagnose_odm_failure(log)
+    assert "kilometres" in msg and "auto-boundary" in msg and "translation-only" in msg

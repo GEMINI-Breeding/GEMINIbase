@@ -121,6 +121,11 @@ QUALITY_PRESETS: dict[str, list[dict]] = {
         {"name": "skip-3dmodel", "value": True},
         {"name": "orthophoto-resolution", "value": 5},
         {"name": "dem-resolution", "value": 5},
+        # Keep the map to where the cameras were: small separate
+        # reconstructions beside the main one (low flights, bare early dates)
+        # otherwise land km away and stretch the map until a raster step runs
+        # out of memory (2024-06-12, 2025 low flights).
+        {"name": "auto-boundary", "value": True},
     ],
     # A fine map with a light reconstruction: the orthophoto at 1 cm/px (what
     # object detection and per-plot traits use), while the parts that cost
@@ -450,6 +455,25 @@ def _diagnose_odm_failure(log_lines: list[str]) -> str:
             "orthophoto is made. Use the \"Detailed map\" quality (fewer image "
             "features, light point cloud and mesh, same 1 cm orthophoto), or "
             "give the worker more memory."
+        )
+
+    # A map stretched over kilometres: small separate reconstructions beside
+    # the main one get only a translation from GPS ("translation-only
+    # alignment") and land far away, so the DEM/orthophoto canvas grows to
+    # tens of thousands of pixels a side and a raster step is killed. Memory
+    # is the symptom, not the cause.
+    sizes = re.findall(r"Input file size is (\d+), (\d+)", tail)
+    huge = any(int(w) * int(h) > 2_000_000_000 for w, h in sizes)
+    if huge and ("Killed" in tail or "Child returned 137" in tail
+                 or "Whoops! You ran out of memory" in tail):
+        stray = any("translation-only alignment" in ln for ln in log_lines)
+        return (
+            "the map came out kilometres wide ("
+            + " × ".join(sizes[-1]) + " px), so a raster step ran out of memory"
+            + ("; small separate reconstructions were placed far from the field "
+               "(translation-only alignment)" if stray else "")
+            + ". Retry with the custom option --auto-boundary (keeps the map to "
+            "where the cameras were), or leave out stray frames in Review images."
         )
 
     # OOM-killer SIGKILL on a sub-process. Most common ODM failure on

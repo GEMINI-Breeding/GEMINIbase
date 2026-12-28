@@ -33,6 +33,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
+from gemini.workers.season_dates import season_for_date
 from gemini.workers.auth import WorkerSession
 
 logger = logging.getLogger(__name__)
@@ -209,6 +210,18 @@ def _ensure_dataset(
         # Network-level error — bubble up; insert_trait_records will fail
         # at the validity check anyway.
         logger.warning(f"Dataset ensure failed for {dataset_name!r}: {e}")
+
+
+def _season_name(http: WorkerSession, scope: dict) -> str:
+    """The season the records go under: the experiment's season whose dates
+    cover the flight (a winter crop spans two years), else the path's year."""
+    try:
+        resp = http.get("/api/seasons", params={"experiment_name": scope["experiment_name"]})
+        seasons = resp.json() if resp.ok else []
+    except Exception as e:
+        logger.warning(f"Trait ingest: listing seasons failed: {e}")
+        seasons = []
+    return season_for_date(seasons if isinstance(seasons, list) else [], scope["date"], scope["year"])
 
 
 def _ensure_season_and_site(
@@ -584,10 +597,11 @@ def ingest_trait_features(
         source=source,
         run_id=run_id,
     )
+    season_name = _season_name(http, scope)
     _ensure_season_and_site(
         http,
         experiment_name=scope["experiment_name"],
-        season_name=scope["year"],
+        season_name=season_name,
         site_name=scope["site_name"],
     )
 
@@ -597,6 +611,11 @@ def ingest_trait_features(
         records = _features_to_records(features, trait_name, source=source)
         if not records:
             continue
+        # The platform it was measured from, so Analyze keeps rover and drone
+        # values of one trait apart.
+        if scope.get("platform"):
+            for r in records:
+                r["record_info"]["platform"] = scope["platform"]
         # Stamp each record's timestamp (the bulk endpoint reads
         # row['timestamp']).
         for r in records:
@@ -639,7 +658,7 @@ def ingest_trait_features(
                 records=group,
                 payload={
                     "experiment_name": scope["experiment_name"],
-                    "season_name": scope["year"],
+                    "season_name": season_name,
                     "site_name": scope["site_name"],
                     # Population scopes the records so the analyze map can join by
                     # plot_number (unique only within a population). The trigger

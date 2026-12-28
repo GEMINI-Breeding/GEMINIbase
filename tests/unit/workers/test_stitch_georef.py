@@ -97,3 +97,20 @@ def test_lane_band_is_placed_beside_the_gps_line(tmp_path):
     band_m = 150 * track_m / 600
     m_per_deg_lon = 111_320 * np.cos(np.radians(LAT0))
     assert abs(lon_t - LON0) * m_per_deg_lon == pytest.approx(band_m / 2, rel=0.05)
+
+
+def test_lane_band_counts_one_frame_beyond_the_gps_span(tmp_path):
+    # The mosaic holds the span between the first and last frame centres plus
+    # one frame's own length: scaled by the span alone, the band comes out at
+    # its true width (Riverside lanes were 40-60 % too narrow without this).
+    gps = southbound()
+    track_m = np.hypot(0, 3e-6 * 7 * 111_320)
+    # Mosaic 900 px long = the GPS span (600 px) + one frame (1080 px at 150/540 = 300 px).
+    band = {"offset_px": -270.0, "size_px": 540, "along_px": 1080}  # 1080 * 150/540 = 300 mosaic px
+    out = tmp_path / "top.tif"
+    assert georef.georeference_plot(strip(tmp_path / "t.png", w=900, h=150), gps, out, band=band)
+    with rasterio.open(out) as src:
+        px = float(np.hypot(src.transform.a, src.transform.d))
+    assert px * 900 == pytest.approx(track_m * 900 / 600, rel=0.02)
+    # The band is 150 px across at the same scale: 1.5 x the old estimate.
+    assert px * 150 == pytest.approx(150 * track_m / 600, rel=0.02)

@@ -21,7 +21,7 @@ from __future__ import annotations
 import io
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -154,6 +154,89 @@ def exif_record(blob: bytes) -> dict:
             pass
     rec["timestamp"] = clock
     return rec
+
+
+# ── per-frame JSON sidecars ─────────────────────────────────────────────────
+#
+# Camera rigs that do not write EXIF GPS (the 2024 GEMINI phone rig, an iPhone
+# and a FLIR camera on the Amiga or on a drone) save one JSON per frame beside
+# the images, in a meta_json/ folder, with the same file stem:
+#   {"gps": {"latitude": "38.53", "longitude": "-121.77", "altitude": "19.1",
+#            "timestamp": "2024-08-15 18:22:24 +0000"},
+#    "info": {"epochTime": "1723746145.96"}, "attitude": {...}, ...}
+
+_JSON_LAT = ("latitude", "lat", "gpslatitude")
+_JSON_LON = ("longitude", "lon", "lng", "long", "gpslongitude")
+_JSON_ALT = ("altitude", "alt", "gpsaltitude", "elevation", "height")
+_JSON_TIME = ("epochtime", "epoch", "unix_time", "timestamp", "time")
+
+
+def _json_pick(d: dict, keys: tuple) -> Any:
+    low = {str(k).lower(): v for k, v in d.items()}
+    for k in keys:
+        if k in low and low[k] not in (None, ""):
+            return low[k]
+    return None
+
+
+def _json_time(v: Any) -> Optional[float]:
+    try:
+        t = float(v)
+        return t / 1000.0 if t > 1e11 else t      # milliseconds
+    except (TypeError, ValueError):
+        pass
+    try:
+        ts = pd.Timestamp(str(v))
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.timestamp()
+    except Exception:
+        return None
+
+
+def frame_json_record(blob: bytes) -> Optional[dict]:
+    """{timestamp, lat, lon, alt, time_zone_known} from a frame's JSON sidecar,
+    or None when it holds no position. The position is read from a "gps" (or
+    "location", "position") object or the top level; the time from
+    info.epochTime, then the fix's own timestamp."""
+    import json
+
+    try:
+        d = json.loads(blob.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    place = next((d[k] for k in ("gps", "GPS", "location", "position") if isinstance(d.get(k), dict)), d)
+    try:
+        lat = float(_json_pick(place, _JSON_LAT))
+        lon = float(_json_pick(place, _JSON_LON))
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
+        return None
+    try:
+        alt = float(_json_pick(place, _JSON_ALT))
+    except (TypeError, ValueError):
+        alt = None
+    info = d.get("info") if isinstance(d.get("info"), dict) else {}
+    t = None
+    for src in (info, d, place):
+        t = _json_time(_json_pick(src, _JSON_TIME))
+        if t is not None:
+            break
+    return {"timestamp": t, "lat": lat, "lon": lon, "alt": alt, "time_zone_known": t is not None}
+
+
+def frame_json_index(object_names: list[str]) -> dict[str, str]:
+    """Image stem → its JSON sidecar, from a listing: a .json with the same
+    stem as an image (in meta_json/, Metadata/ or beside it)."""
+    out: dict[str, str] = {}
+    for n in object_names:
+        base = n.rsplit("/", 1)[-1]
+        if base.lower().endswith(".json") and base.lower() != "collection.json":
+            out.setdefault(base[:-5], n)
+    return out
 
 
 # ── ArduPilot logs ──────────────────────────────────────────────────────────

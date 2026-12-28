@@ -139,6 +139,14 @@ def georeference_plot(
     # Along-track length from the end-to-end GPS distance (robust to jitter).
     direct_dist = float(np.hypot(xs[-1] - xs[0], ys[-1] - ys[0]))
     width_m = max(direct_dist, 0.5)
+    if band and band.get("size_px") and band.get("along_px"):
+        # The GPS span runs between the first and last frame centres; the
+        # mosaic also holds one frame's own length (half at each end). Scale
+        # by the span alone, so the band's width and offset come out right.
+        frame_along = float(band["along_px"]) * h / float(band["size_px"])
+        span_px = w - frame_along
+        if span_px > 0.2 * w and direct_dist > 0.5:
+            width_m = w * direct_dist / span_px
     u_min, u_max, _, _, _, _ = compute_axes_extents(xs, ys, theta, buffer_frac=0.0)
     gps_cx, gps_cy = xs.mean(), ys.mean()
     u_center = (u_min + u_max) / 2.0

@@ -337,12 +337,17 @@ class GeoWorker(BaseWorker):
         log_df = pd.DataFrame()
         logs_read: dict[str, int] = {}
         logs_unread: list[str] = []
+        sidecars: dict[str, str] = {}
         if mode == "own_metadata":
+            listing = [o.object_name for o in client.list_objects(STORAGE_BUCKET, scope, recursive=True)]
+            # Per-frame JSON sidecars (a phone rig's meta_json/): positions for frames with no EXIF GPS.
+            sidecars = sync.frame_json_index([n for n in listing if "/Images/" not in n or n.endswith(".json")])
             logs = [
-                o.object_name for o in client.list_objects(STORAGE_BUCKET, scope, recursive=True)
-                if "/Metadata/" in o.object_name
-                and o.object_name.lower().endswith(sync.GPS_LOG_EXTS)
-                and o.object_name.rsplit("/", 1)[-1].lower() not in sync.NOT_LOGS
+                n for n in listing
+                if "/Metadata/" in n
+                and n.lower().endswith(sync.GPS_LOG_EXTS)
+                and n.rsplit("/", 1)[-1].lower() not in sync.NOT_LOGS
+                and not (n.lower().endswith(".json") and n.rsplit("/", 1)[-1][:-5] in sidecars)
             ]
             frames = []
             with tempfile.TemporaryDirectory() as tmp:
@@ -406,8 +411,25 @@ class GeoWorker(BaseWorker):
                 finally:
                     r.close()
                     r.release_conn()
-                rows.append({"image": obj.rsplit("/", 1)[-1], **rec,
-                             "gps_source": "exif" if rec["lat"] is not None else "none"})
+                source = "exif" if rec["lat"] is not None else "none"
+                stem = obj.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                # A sidecar wins over EXIF: the rig writes the fix at full precision and the time to the
+                # sub-second, where its EXIF rounds both (about 0.1 m and to whole seconds).
+                if stem in sidecars:
+                    r = client.get_object(STORAGE_BUCKET, sidecars[stem])
+                    try:
+                        side = sync.frame_json_record(r.read())
+                    finally:
+                        r.close()
+                        r.release_conn()
+                    if side:
+                        # A sidecar with no time keeps the photo's own time and whether its
+                        # time zone is known (else a UTC EXIF time would be shifted).
+                        if side.get("timestamp") is None:
+                            side = {k: v for k, v in side.items() if k not in ("timestamp", "time_zone_known")}
+                        rec = {**rec, **{k: v for k, v in side.items() if v is not None}}
+                        source = "frame_json"
+                rows.append({"image": obj.rsplit("/", 1)[-1], **rec, "gps_source": source})
             df = pd.DataFrame(rows, columns=["image", "timestamp", "lat", "lon", "alt",
                                              "time_zone_known", "gps_source"])
             # A camera clock with no time zone, matched to a UTC log or track:

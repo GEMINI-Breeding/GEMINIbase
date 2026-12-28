@@ -300,6 +300,7 @@ class StitchWorker(BaseWorker):
                         band = {
                             "offset_px": plan.band_offset_px(mask, split, fw, fh),
                             "size_px": plan.band_size_px(mask, split, fw, fh),
+                            "along_px": plan.band_along_px(mask, split, fw, fh),
                             "extra_m": float(plot.get("lane_offset_m") or 0.0),
                         }
                     if mask is not None:
@@ -474,10 +475,34 @@ class StitchWorker(BaseWorker):
             raise ValueError("The plot boundary version has no plot polygons.")
 
         client = _get_minio_client()
-        listed = [o.object_name for o in client.list_objects(STORAGE_BUCKET, stitch_prefix)]
-        tifs = sorted(
-            n for n in listed if re.fullmatch(r".*/georeferenced_plot_(.+)_utm\.tif", n)
-        )
+        # Each plot from its newest successful stitch: the main version, then
+        # re-stitches of some plots (oldest to newest) where they made that
+        # plot; a person's per-plot choice (plot_versions) over all of them.
+        later = [x.rstrip("/") + "/" for x in p.get("extra_stitch_prefixes") or []]
+        chosen = {str(k): v.rstrip("/") + "/" for k, v in (p.get("plot_versions") or {}).items()}
+        listing: dict = {}
+        for pre in [stitch_prefix, *later, *chosen.values()]:
+            if pre not in listing:
+                listing[pre] = [o.object_name for o in client.list_objects(STORAGE_BUCKET, pre)]
+        tif_re = r".*/georeferenced_plot_(.+)_utm\.tif"
+        source: dict = {}  # stitched plot -> (version prefix, its tif)
+        for i, pre in enumerate([stitch_prefix, *later]):
+            for n in listing[pre]:
+                m = re.fullmatch(tif_re, n)
+                if not m:
+                    continue
+                pid = m.group(1)
+                # A later version replaces an earlier one only where it made a
+                # mosaic: a re-stitch that failed after georeferencing keeps the
+                # older good plot.
+                if i and pid in source and associate.plot_mosaic(listing[pre], pid) is None:
+                    continue
+                source[pid] = (pre, n)
+        for pid, pre in chosen.items():
+            hit = [n for n in listing[pre] if (m := re.fullmatch(tif_re, n)) and m.group(1) == pid]
+            if hit:
+                source[pid] = (pre, hit[0])
+        tifs = sorted(n for _, n in source.values())
         if not tifs:
             raise ValueError(
                 "This stitch version has no georeferenced plots to associate."
@@ -486,7 +511,7 @@ class StitchWorker(BaseWorker):
         centres, footprints = {}, {}
         with tempfile.TemporaryDirectory(prefix="gemi_assoc_") as tmp:
             for name in tifs:
-                pid = re.fullmatch(r".*/georeferenced_plot_(.+)_utm\.tif", name).group(1)
+                pid = re.fullmatch(tif_re, name).group(1)
                 local = Path(tmp) / f"{pid}.tif"
                 client.fget_object(STORAGE_BUCKET, name, str(local))
                 centres[pid] = georef.center_wgs84(local)
@@ -502,13 +527,16 @@ class StitchWorker(BaseWorker):
         matches = associate.match(centres, polygons)
         # A plot with a placement but no mosaic (a stitch that failed after
         # georeferencing) has no image to file: left unmatched.
-        mosaics = {pid: associate.plot_mosaic(listed, pid) for pid in centres}
+        mosaics = {pid: associate.plot_mosaic(listing[source[pid][0]], pid) for pid in centres}
         no_image = sorted(pid for pid, m in mosaics.items() if m is None)
         for pid in no_image:
             matches[pid] = None
         # Plots marked from drone boundaries name their plot: that polygon,
         # if this boundary version has it, wherever the GPS put the mosaic.
-        marked = associate.marked_plots(self._read_manifest(client, stitch_prefix))
+        marked: dict = {}
+        for pre in dict.fromkeys(pre for pre, _ in source.values()):
+            got = associate.marked_plots(self._read_manifest(client, pre))
+            marked.update({pid: lab for pid, lab in got.items() if source.get(pid, ("",))[0] == pre})
         by_label = associate.by_label(polygons)
         named = 0
         for pid, label in marked.items():
@@ -532,7 +560,7 @@ class StitchWorker(BaseWorker):
         for pid in sorted(matches, key=lambda x: (len(x), x)):
             props = matches[pid]
             row = {"stitched_plot": pid, "matched": props is not None,
-                   "centre": list(centres[pid])}
+                   "centre": list(centres[pid]), "stitch": source[pid][0]}
             if pid in no_image:
                 row["no_image"] = True
             if props is not None:

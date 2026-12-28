@@ -954,6 +954,23 @@ def test_fetch_long_population_filter_reads_the_column(monkeypatch):
     assert set(df["population"]) == {"Cowpea"}
 
 
+def test_a_plain_name_never_pools_two_platforms(monkeypatch):
+    """A trait measured by drone and rover: its plain name is its records with no platform, and
+    with none of those the request stops and names the parts to ask for."""
+    import pytest
+
+    from gemini.rest_api.controllers import multivariate_analysis as mv
+
+    d, r = _rec(1, None, None), _rec(2, None, None)
+    d.record_info, r.record_info = {"platform": "Drone"}, {"platform": "Rover"}
+    monkeypatch.setattr(mv.TraitRecord, "filter", lambda **kw: iter([d, r]))
+    with pytest.raises(ValueError, match=r"'t \(Drone\)'"):
+        mv._fetch_long(mv.MultivariateRequest(trait_names=["t"]))
+    monkeypatch.setattr(mv.TraitRecord, "filter", lambda **kw: iter([d, r]))
+    df, _ = mv._fetch_long(mv.MultivariateRequest(trait_names=["t (Rover)"]))
+    assert df["plot_number"].tolist() == [2]
+
+
 def test_catalog_maps_rows_and_blanks(monkeypatch):
     """The dashboard's record list: one entry per grouped row, empty
     population → None, null trait names dropped, counts as ints."""

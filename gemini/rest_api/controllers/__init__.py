@@ -22,6 +22,7 @@ from gemini.rest_api.controllers.geojson import GeoJsonController
 from gemini.rest_api.controllers.csv_data import CsvController
 from gemini.rest_api.controllers.jobs import JobController
 from gemini.rest_api.controllers.legacy_import import LegacyImportController
+from gemini.rest_api.controllers.bundles import BundleController
 from gemini.rest_api.controllers.plot_geometry import PlotGeometryController
 from gemini.rest_api.controllers.model_management import ModelManagementController
 from gemini.rest_api.controllers.annotations import AnnotationsController
@@ -37,6 +38,7 @@ from gemini.rest_api.controllers.kit_rename import KitRenameController
 from gemini.rest_api.controllers.migrate_dataset_paths import MigrateDatasetPathsController
 from gemini.rest_api.controllers.multivariate_analysis import MultiVariateAnalysisController
 from gemini.rest_api.controllers.process_state import ProcessStateController
+from gemini.rest_api.controllers.season_curve import SeasonCurveController
 
 controllers = {
     "populations": PopulationController,
@@ -63,6 +65,7 @@ controllers = {
     "csv": CsvController,
     "jobs": JobController,
     "legacy_import": LegacyImportController,
+    "bundles": BundleController,
     "plot_geometry": PlotGeometryController,
     "model_management": ModelManagementController,
     "annotations": AnnotationsController,
@@ -78,5 +81,6 @@ controllers = {
     "kit_rename": KitRenameController,
     "multivariate_analysis": MultiVariateAnalysisController,
     "process_state": ProcessStateController,
+    "season_curves": SeasonCurveController,
 }
 
