@@ -169,6 +169,11 @@ def test_calibrated_copy_name_and_values():
     assert calibrated_name("pod count (v2)", "Yield") == "pod count (v2) · calibrated to Yield"
     out = calibrated_values(pd.Series([0, 10, 20]), 1.5, 2.0)
     assert out.tolist() == [1.5, 21.5, 41.5]
+    # never-negative traits stay non-negative; signed ones (temperatures) do not
+    assert calibrated_values(pd.Series([0, 10]), -1.2, 2.0).tolist() == [0.0, 18.8]
+    # fitted to field values that go below 0 (canopy minus air): not floored
+    assert calibrated_values(pd.Series([0, 10]), -1.2, 2.0, field_min=-3.0).tolist() == [-1.2, 18.8]
+    assert calibrated_values(pd.Series([-2.0, 3.0]), -1.0, 1.0).tolist() == [-3.0, 2.0]
 
 
 @pytest.mark.parametrize("name,expected", [

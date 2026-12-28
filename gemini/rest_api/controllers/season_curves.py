@@ -494,6 +494,20 @@ def readouts(tt: np.ndarray, yy: np.ndarray, onset_share: float = 0.5) -> dict:
     return out
 
 
+def window_notes(family: str, yd: np.ndarray, onset_share: float = 0.5) -> list[str]:
+    """Say when the flights do not cover the part of the season a readout needs (e.g. a season cut off before the peak)."""
+    if family == "cumulative" or len(yd) < 2 or not np.isfinite(yd).any():
+        return []
+    k = int(np.nanargmax(yd))
+    if k == len(yd) - 1:
+        return ["still rising at the last flight: the peak came later, so peak and peak time are the last flight's"]
+    if k == 0:
+        return ["already falling at the first flight: the peak came earlier, so peak and peak time are the first flight's"]
+    if yd[0] >= onset_share * yd[k]:
+        return ["already past the onset level at the first flight: onset is before the flights (left empty)"]
+    return []
+
+
 def dense(t: np.ndarray, n: int = 200) -> np.ndarray:
     return np.linspace(float(t.min()), float(t.max()), n)
 
@@ -535,6 +549,7 @@ def model_series(t: Sequence[float], y: Sequence[Optional[float]], *, smoother: 
             warn.append("the curve follows the points poorly")
         for k in fit["at_bound"]:
             warn.append(BOUND_NOTES.get(k, f"{k} sits at its limit: the flights do not pin it down"))
+        warn += window_notes(c.family, yd, onset_share)
         out["message"] = "; ".join(warn) or None
     else:
         out["readouts"] = readouts(tt, target, onset_share)
@@ -569,6 +584,21 @@ def day_numbers(dates: Sequence[date], planting: Optional[date]) -> list[float]:
     return [float((d - origin).days) for d in dates]
 
 
+def gdd_at(d: date, origin: date, daily: dict) -> tuple[float, int]:
+    """Growing degree days from `origin` up to (not including) `d`, from daily values keyed by date; days
+    without a value count as the mean day. Returns the sum and how many days were filled."""
+    mean = float(np.mean(list(daily.values()))) if daily else 0.0
+    total, filled, day = 0.0, 0, origin
+    while day < d:
+        v = daily.get(day)
+        if v is None:
+            filled += 1
+            v = mean
+        total += float(v)
+        day = date.fromordinal(day.toordinal() + 1)
+    return total, filled
+
+
 def trait_name_for(source: str, curve: Optional[str], key: str) -> str:
     """`pod count (model) · logistic · midpoint`; readouts without a curve
     name the smoothing-free view: `pod count (model) · season · peak time`."""
@@ -579,7 +609,10 @@ def trait_name_for(source: str, curve: Optional[str], key: str) -> str:
 
 
 def unit_for(unit: str, trait_units: Optional[str], x_axis: str) -> Optional[str]:
-    days = "days after planting" if x_axis == "dap" else "days after first flight"
     v = trait_units or "value"
+    if x_axis == "gdd":
+        return {"value": trait_units, "day": "growing degree days (°C·d) after planting", "per day": "per °C·d",
+                "value per day": f"{v} per °C·d", "value·day": f"{v}·°C·d", "": None}.get(unit, None)
+    days = "days after planting" if x_axis == "dap" else "days after first flight"
     return {"value": trait_units, "day": days, "per day": "per day", "value per day": f"{v} per day",
             "value·day": f"{v}·day", "": None}.get(unit, None)

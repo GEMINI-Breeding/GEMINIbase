@@ -247,6 +247,9 @@ def check(pairs: pd.DataFrame, mode: Mode) -> dict:
                 "intercept": round(f[0], 6),
                 "slope": round(f[1], 6),
                 "held_out": _cross_validated(pairs),
+                # Whether the field measurement is ever below 0 (a temperature difference
+                # can be; a count cannot): the calibrated copy is floored at 0 only if not.
+                "field_min": float(pairs["y"].min()),
             }
     return out
 
@@ -306,9 +309,18 @@ def calibrated_name(trait: str, reference: str) -> str:
     return f"{trait} · calibrated to {reference}"
 
 
-def calibrated_values(values: pd.Series, intercept: float, slope: float) -> pd.Series:
-    """The calibration line applied: what the field measurement would read."""
-    return intercept + slope * values.astype(float)
+def calibrated_values(values: pd.Series, intercept: float, slope: float,
+                      field_min: Optional[float] = None) -> pd.Series:
+    """The calibration line applied: what the field measurement would read.
+    A trait that is never negative (counts, cover, height, yield) stays so: a line with
+    a negative intercept would otherwise turn a detector's 0 into, say, -1.2 flowers.
+    Never negative means both the image values and the field values it was fitted to
+    (`field_min`, when known): canopy minus air temperature can be below 0 in the field."""
+    v = values.astype(float)
+    out = intercept + slope * v
+    if len(v.dropna()) and v.min() >= 0 and (field_min is None or field_min >= 0):
+        out = out.clip(lower=0)
+    return out
 
 
 _UNIT = re.compile(r"^[a-z\u00b0%]{0,4}/[a-z0-9]{1,4}$", re.I)
