@@ -282,6 +282,9 @@ class StitchWorker(BaseWorker):
                     config = dict(base_config)
                     config["image_directory"] = str(img_dir)
                     config["stitching_direction"] = plan.DIRECTION_MAP.get(ui_dir.lower(), "DOWN")
+                    # RIGHT mosaics come out mirrored unless AgRowStitch flips them back.
+                    config["change_orientation"] = plan.orientation_fix(
+                        config["stitching_direction"], config.get("change_orientation"))
                     mask = plan.choose_crop_mask(settings.get("crop_rules"), ui_dir, heading)
                     # Several plots per frame: keep only this plot's lane.
                     lanes = int(plot.get("lanes") or 1)
@@ -319,6 +322,7 @@ class StitchWorker(BaseWorker):
                                        content_type="image/png")
                     info = {"frames": len(frames), "mask": config.get("mask"),
                             "stitching_direction": config["stitching_direction"],
+                            "change_orientation": config.get("change_orientation"),
                             "mosaic": output_prefix + png_name}
                     if lanes > 1:
                         info.update({"lane": int(plot.get("lane") or 1), "lanes": lanes,

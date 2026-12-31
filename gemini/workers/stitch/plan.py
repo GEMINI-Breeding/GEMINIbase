@@ -23,6 +23,20 @@ DIRECTION_MAP = {
     "west_to_east": "RIGHT",
 }
 
+def orientation_fix(stitching_direction: str, change_orientation: Any) -> Any:
+    """AgRowStitch's change_orientation for this plot, so the mosaic is not a mirror image.
+
+    AgRowStitch turns every frame so the stitching edge is on the left: UP and DOWN
+    rotate it 90 degrees (no mirroring), LEFT leaves it, and RIGHT flips it left-right.
+    A RIGHT mosaic is therefore a mirror image of the field unless change_orientation
+    is '180', which flips it back (and moves the frames' positions with it). A value
+    the person set themselves is kept.
+    """
+    if str(stitching_direction).upper() == "RIGHT" and change_orientation in (None, False, "", "False", "false"):
+        return "180"
+    return change_orientation
+
+
 # The only keys AgRowStitch.load_config accepts — any other key is a
 # KeyError inside AgRowStitch, so unknown ones are dropped (and reported).
 AGROWSTITCH_KEYS = {

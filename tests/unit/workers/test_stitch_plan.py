@@ -143,3 +143,15 @@ def test_lane_mask_merges_with_a_crop_rule_and_offsets_follow():
     # Kept band: rows 100..540, centre 320 → 220 px above the frame centre.
     assert plan.band_offset_px(mask, "top_bottom", 1920, 1080) == -220
     assert plan.band_size_px(mask, "top_bottom", 1920, 1080) == 440
+
+
+def test_right_stitches_are_flipped_back_so_mosaics_are_not_mirrored():
+    # AgRowStitch flips RIGHT frames left-right; '180' flips the mosaic back.
+    assert plan.orientation_fix("RIGHT", False) == "180"
+    assert plan.orientation_fix("right", None) == "180"
+    # Rotations (UP, DOWN) and LEFT do not mirror: nothing to undo.
+    for d in ("LEFT", "UP", "DOWN"):
+        assert plan.orientation_fix(d, False) is False
+    # A value the person chose is kept.
+    assert plan.orientation_fix("RIGHT", "COMPASS") == "COMPASS"
+    assert plan.orientation_fix("RIGHT", "90CW") == "90CW"
