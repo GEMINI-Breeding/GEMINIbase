@@ -114,3 +114,31 @@ def test_lane_band_counts_one_frame_beyond_the_gps_span(tmp_path):
     assert px * 900 == pytest.approx(track_m * 900 / 600, rel=0.02)
     # The band is 150 px across at the same scale: 1.5 x the old estimate.
     assert px * 150 == pytest.approx(150 * track_m / 600, rel=0.02)
+
+
+def _column_zero_lat(tif):
+    with rasterio.open(tif) as src:
+        x, y = src.transform * (0, src.height / 2)
+        from pyproj import Transformer
+        return Transformer.from_crs(src.crs, "EPSG:4326", always_xy=True).transform(x, y)[1]
+
+
+def test_first_frame_side_sets_which_end_of_the_mosaic_meets_the_track_start(tmp_path):
+    gps = southbound()  # starts in the north
+    grew_left, grew_right = tmp_path / "l.tif", tmp_path / "r.tif"
+    assert georef.georeference_plot(strip(tmp_path / "p.png"), gps, grew_left)
+    assert georef.georeference_plot(strip(tmp_path / "p.png"), gps, grew_right, first_frame_left=True)
+    # A mosaic that grew leftward has its first frame on the right: column 0 is the
+    # track's end (south). One turned back from a RIGHT stitch starts at column 0.
+    assert _column_zero_lat(grew_left) == pytest.approx(gps.lat.min(), abs=2e-6)
+    assert _column_zero_lat(grew_right) == pytest.approx(gps.lat.max(), abs=2e-6)
+
+
+def test_first_frame_side_is_read_from_agrowstitchs_frame_record(tmp_path):
+    assert georef.first_frame_at_left(tmp_path) is None
+    pd.DataFrame({"image": ["a", "b", "c"], "x": [4400.0, 2700.0, 1050.0], "y": [480.0] * 3}).to_csv(
+        tmp_path / "full_res_images_image_registration.csv")
+    assert georef.first_frame_at_left(tmp_path) is False
+    pd.DataFrame({"image": ["a", "b", "c"], "x": [100.0, 1800.0, 3400.0], "y": [480.0] * 3}).to_csv(
+        tmp_path / "full_res_images_image_registration.csv")
+    assert georef.first_frame_at_left(tmp_path) is True

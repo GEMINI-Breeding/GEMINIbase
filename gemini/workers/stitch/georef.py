@@ -88,12 +88,32 @@ def estimate_cross_track(xs, ys, theta: float, fixed_min: float = 1.0):
     return height_need, v_min, v_max
 
 
+def first_frame_at_left(final_mosaics_dir: Path) -> Optional[bool]:
+    """Whether the plot's first frame sits at the mosaic's left edge.
+
+    Read from AgRowStitch's own record of where each frame landed
+    (final_mosaics/full_res_*_registration.csv: image, x, y, in capture
+    order). None when there is no such record.
+    """
+    import pandas as pd
+
+    for csv in sorted(Path(final_mosaics_dir).glob("full_res_*registration.csv")):
+        try:
+            x = pd.read_csv(csv)["x"].astype(float).dropna().to_numpy()
+        except Exception:  # an unreadable record: say nothing
+            continue
+        if x.size >= 2 and x[0] != x[-1]:
+            return bool(x[0] < x[-1])
+    return None
+
+
 def georeference_plot(
     mosaic_path: Path,
     gps_df: Any,
     out_tif: Path,
     *,
     band: Optional[dict] = None,
+    first_frame_left: bool = False,
 ) -> bool:
     """Write out_tif: the mosaic as a UTM GeoTIFF laid along the GPS track.
 
@@ -105,6 +125,12 @@ def georeference_plot(
     pixels (its true cross-track width) and moved off the GPS line by the
     band's offset, instead of being centred on the line at a nominal 1 m.
     Plus an optional "extra_m" offset (metres, same direction) for tuning.
+
+    The mosaic is laid with its first frame at the GPS track's start. A mosaic
+    that grew leftward (AgRowStitch's own way, and LEFT/UP/DOWN stitches) has
+    the first frame at its right edge; pass first_frame_left=True for one that
+    grew rightward (a RIGHT stitch turned back with change_orientation '180'),
+    which turns the mosaic half a turn so its left edge goes to the start.
     """
     import rasterio
     from PIL import Image, ImageFile
@@ -134,6 +160,8 @@ def georeference_plot(
     theta = fit_angle_pca(xs, ys)
     cos_t, sin_t = math.cos(theta), math.sin(theta)
     if (cos_t * xs[-1] + sin_t * ys[-1]) < (cos_t * xs[0] + sin_t * ys[0]):
+        theta += math.pi
+    if first_frame_left:
         theta += math.pi
 
     # Along-track length from the end-to-end GPS distance (robust to jitter).

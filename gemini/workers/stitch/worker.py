@@ -347,7 +347,12 @@ class StitchWorker(BaseWorker):
                             logger.warning("Plot %s: frame-tie georeference failed: %s", pid, exc)
                     if pinned:
                         info.update(pinned)
-                    if pinned or georef.georeference_plot(found[0], rows, tif, band=band):
+                    left = georef.first_frame_at_left(outer / "final_mosaics")
+                    if left is None:  # no frame record: go by how it was stitched
+                        left = (config["stitching_direction"] == "RIGHT"
+                                and config.get("change_orientation") == "180")
+                    if pinned or georef.georeference_plot(found[0], rows, tif, band=band,
+                                                          first_frame_left=left):
                         client.fput_object(STORAGE_BUCKET, output_prefix + tif.name, str(tif),
                                            content_type="image/tiff")
                         utm_tifs.append(tif)
