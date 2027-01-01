@@ -1974,7 +1974,24 @@ class _Conflict(Exception):
     pass
 
 
-def _save_calibrated_copy(req, name: Optional[str], cal: dict, ref: dict, ref_name: str, result: dict) -> dict:
+def _drop_dates(pairs: pd.DataFrame, excluded: Optional[List[str]]) -> pd.DataFrame:
+    """The pairs without the flight dates the person left out."""
+    if not excluded or pairs.empty:
+        return pairs
+    keep = ~pairs["date"].astype(str).str[:10].isin({str(d)[:10] for d in excluded})
+    return pairs[keep].reset_index(drop=True)
+
+
+def _add_fits(out: dict, pairs: pd.DataFrame, data) -> None:
+    """For the same quantity: the fit choices, their held-out scores and the
+    per-date table (trait_check.fit_choices)."""
+    from gemini.rest_api.controllers.trait_check import fit_choices
+    if data.mode == "same" and len(pairs) >= 3:
+        out["fit_choices"] = fit_choices(pairs, data.reference_kind)
+
+
+def _save_calibrated_copy(req, name: Optional[str], cal: dict, ref: dict, ref_name: str, result: dict,
+                          fit: Optional[dict] = None) -> dict:
     """Write the copy (see MultiVariateAnalysisController.calibrated_copy)."""
     import json
 
@@ -2002,8 +2019,24 @@ def _save_calibrated_copy(req, name: Optional[str], cal: dict, ref: dict, ref_na
     if not rows:
         raise ValueError("no records of the trait in this scope")
     df = pd.DataFrame(rows)
-    df["calibrated"] = calibrated_values(df["value"], float(cal["intercept"]), float(cal["slope"]),
-                                         cal.get("field_min"))
+    if fit and fit.get("key") not in (None, "one_line"):
+        from gemini.rest_api.controllers.trait_check import predict
+        coef = {"intercept": float(fit["intercept"]), "slope": float(fit["slope"])}
+        if fit.get("per_date"):
+            coef["per_date"] = fit["per_date"]
+        if fit.get("per_genotype") is not None:
+            coef["per_genotype"] = fit["per_genotype"]
+        vals = [predict(coef, float(v), str(d)[:10], a) for v, d, a in zip(df["value"], df["date"], df["accession"])]
+        df["calibrated"] = pd.Series(vals, index=df.index, dtype=float)
+        # A line per date covers the checked dates only.
+        df = df[df["calibrated"].notna()].copy()
+        if df.empty:
+            raise ValueError("no records on the checked dates")
+        if df["value"].min() >= 0 and (cal.get("field_min") is None or cal["field_min"] >= 0):
+            df["calibrated"] = df["calibrated"].clip(lower=0)
+    else:
+        df["calibrated"] = calibrated_values(df["value"], float(cal["intercept"]), float(cal["slope"]),
+                                             cal.get("field_min"))
     source = Trait.get(trait_name=req.trait_name)
     units = None
     if ref.get("trait"):
@@ -2011,7 +2044,13 @@ def _save_calibrated_copy(req, name: Optional[str], cal: dict, ref: dict, ref_na
         units = getattr(rt, "trait_units", None) if rt else None
     calibration = {
         "intercept": cal["intercept"], "slope": cal["slope"], "held_out": cal.get("held_out"),
-        "reference": {k: ref.get(k) for k in ("dataset", "dataset_id", "column", "trait", "date")},
+        "fit": (fit or {}).get("key", "one_line"),
+        "fit_scores": (fit or {}).get("scores"),
+        "per_date": (fit or {}).get("per_date"),
+        "per_genotype": (fit or {}).get("per_genotype"),
+        "reference_kind": getattr(req, "reference_kind", None),
+        "excluded_dates": getattr(req, "excluded_dates", None) or [],
+        "reference": {k: ref.get(k) for k in ("dataset", "dataset_id", "dataset_ids", "column", "trait", "date", "dates")},
         "n_pairs": result.get("n_pairs"), "at": datetime.now().isoformat(timespec="seconds"),
         "scope": {k: getattr(req, k) for k in ("experiment_names", "season_names", "site_names", "populations")},
     }
@@ -2639,7 +2678,9 @@ class MultiVariateAnalysisController(Controller):
         try:
             if data.reference_trait:
                 return self._trait_check_against_trait(data)
-            if not data.reference_dataset_id or not data.reference_column:
+            ids = [i for i in (data.reference_dataset_ids or []) if i] or (
+                [data.reference_dataset_id] if data.reference_dataset_id else [])
+            if not ids or not data.reference_column:
                 return Response(
                     content=RESTAPIError(
                         error="invalid_request",
@@ -2647,7 +2688,8 @@ class MultiVariateAnalysisController(Controller):
                     ),
                     status_code=400,
                 )
-            ds = ReferenceDataset.get_by_id(id=data.reference_dataset_id)
+            sets = [ReferenceDataset.get_by_id(id=i) for i in ids]
+            ds = sets[0] if sets and all(x is not None for x in sets) else None
             if ds is None:
                 return Response(
                     content=RESTAPIError(
@@ -2656,7 +2698,9 @@ class MultiVariateAnalysisController(Controller):
                     ),
                     status_code=404,
                 )
-            if data.reference_column not in (ds.trait_columns or []):
+            bad = next((x for x in sets if data.reference_column not in (x.trait_columns or [])), None)
+            if bad is not None:
+                ds = bad
                 return Response(
                     content=RESTAPIError(
                         error="invalid_request",
@@ -2685,17 +2729,21 @@ class MultiVariateAnalysisController(Controller):
                     status_code=400,
                 )
             wide = _aggregate_per_plot(df, req) if not df.empty else df
-            pairs = pair_records(
+            parts = [pair_records(
                 wide,
                 data.trait_name,
-                ds.get_plots(),
+                x.get_plots(),
                 data.reference_column,
                 # A whole-season value (yield, days to flowering) pairs with
                 # every flight, whatever date its sheet carries.
-                ref_date=None if data.season_value else ds.dataset_date,
+                ref_date=None if data.season_value else x.dataset_date,
                 max_days=data.max_days,
-            )
+            ) for x in sets]
+            parts = [q for q in parts if not q.empty] or parts[:1]
+            pairs = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["date", "plot"], keep="first")
+            pairs = _drop_dates(pairs, data.excluded_dates)
             out = check(pairs, data.mode)
+            _add_fits(out, pairs, data)
             out.update({
                 "trait_name": data.trait_name,
                 "reference": {
@@ -2703,7 +2751,10 @@ class MultiVariateAnalysisController(Controller):
                     "dataset": ds.name,
                     "column": data.reference_column,
                     "date": ds.dataset_date.isoformat() if ds.dataset_date and not data.season_value else None,
+                    "dataset_ids": [str(x.id) for x in sets],
+                    "dates": sorted(x.dataset_date.isoformat() for x in sets if x.dataset_date),
                 },
+                "excluded_dates": data.excluded_dates or [],
                 "pairs": pairs.head(5000).to_dict(orient="records"),
             })
             return Response(content=out, status_code=200)
@@ -2747,7 +2798,9 @@ class MultiVariateAnalysisController(Controller):
                  for d, plots in groups]
         parts = [p for p in parts if not p.empty]
         pairs = pd.concat(parts, ignore_index=True) if parts else pair_records(image, data.trait_name, [], ref)
+        pairs = _drop_dates(pairs, data.excluded_dates)
         out = check(pairs, data.mode)
+        _add_fits(out, pairs, data)
         dates = [d for d, _ in groups]
         out.update({
             "trait_name": data.trait_name,
@@ -2831,8 +2884,23 @@ class MultiVariateAnalysisController(Controller):
                     error="no_calibration",
                     error_description="Too few plots pair with the field measurement to fit a calibration."),
                     status_code=400)
-            held = cal.get("held_out") or {}
-            r2 = held.get("r2")
+            fit = None
+            if data.fit and data.fit != "one_line":
+                from gemini.rest_api.controllers.trait_check import fit_coefficients
+                choice = next((f for f in (out.get("fit_choices") or {}).get("fits", []) if f["key"] == data.fit), None)
+                if choice is None or not choice.get("allowed"):
+                    return Response(content=RESTAPIError(
+                        error="fit_not_allowed",
+                        error_description=(choice or {}).get("reason") or "That fit is not available for this comparison."),
+                        status_code=400)
+                pairs = pd.DataFrame(out.get("pairs") or [])
+                coef = fit_coefficients(pairs, data.fit) or {}
+                fit = {"key": data.fit, "scores": choice.get("scores"), **coef}
+                sc = choice.get("scores") or {}
+                r2 = sc.get("other_plots") if data.fit == "per_genotype" else sc.get("new_genotypes")
+            else:
+                held = cal.get("held_out") or {}
+                r2 = held.get("r2")
             if not data.force and (r2 is None or r2 < MIN_CALIBRATION_R2):
                 return Response(content=RESTAPIError(
                     error="poor_calibration",
@@ -2844,7 +2912,7 @@ class MultiVariateAnalysisController(Controller):
                     status_code=400)
             ref = out.get("reference") or {}
             ref_name = str(ref.get("trait") or ref.get("column") or "field data")
-            return Response(content=_save_calibrated_copy(req, data.name, cal, ref, ref_name, out), status_code=200)
+            return Response(content=_save_calibrated_copy(req, data.name, cal, ref, ref_name, out, fit), status_code=200)
         except _Conflict as e:
             return Response(content=RESTAPIError(error="exists", error_description=str(e)), status_code=409)
         except Exception as e:
@@ -2905,9 +2973,17 @@ class TraitCheckRequest(RESTAPIBase):
     # The reference: a column of a reference dataset, or another trait in
     # the app (field data uploaded as trait records) named by reference_trait.
     reference_dataset_id: Optional[str] = None
+    # The same column of several reference datasets (one sheet per date),
+    # pooled: needed for a line per date and the per-date table.
+    reference_dataset_ids: Optional[List[str]] = None
     reference_column: Optional[str] = None
     reference_trait: Optional[str] = None
     mode: Literal["same", "related"] = "related"
+    # "annotated": objects marked in the images (only what is visible);
+    # "field": measured in the field. Decides which fits are offered.
+    reference_kind: Optional[Literal["annotated", "field"]] = None
+    # Flight dates left out of the comparison and the fit (recorded with a copy).
+    excluded_dates: Optional[List[str]] = None
     experiment_names: Optional[List[str]] = None
     season_names: Optional[List[str]] = None
     site_names: Optional[List[str]] = None
@@ -2936,6 +3012,8 @@ class CalibratedCopyRequest(RESTAPIBase):
 
     check: TraitCheckRequest
     name: Optional[str] = None
+    # Which fit to apply (trait_check.FIT_KEYS); default one line.
+    fit: Optional[Literal["one_line", "ratio", "per_date", "per_genotype"]] = None
     # Save even when the line predicts poorly on what it was not fitted on.
     force: bool = False
 

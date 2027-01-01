@@ -284,6 +284,207 @@ def reference_from_trait(wide: pd.DataFrame, ref_trait: str) -> list[tuple[Optio
 
 # --- where a trait comes from, and calibrated copies ---------------------
 
+# ---------------------------------------------------------------------------
+# Fit choices (Improve a trait → Check against field)
+# ---------------------------------------------------------------------------
+#
+# What a calibration can learn depends on the reference: objects annotated in
+# the images count only what is visible (they check the model), while a field
+# measurement also sees what the camera cannot (hidden flowers), which can
+# differ by genotype. Each choice is scored on data it was not fitted on, the
+# way it would be used: genotypes without a reference, dates without one, and
+# (per genotype) other plots of checked genotypes.
+
+FitKey = Literal["one_line", "ratio", "per_date", "per_genotype"]
+FIT_KEYS: tuple = ("one_line", "ratio", "per_date", "per_genotype")
+DATE_SHRINK = 10.0   # a date's own line counts n/(n+10) against the overall line
+GENOTYPE_SHRINK = 1.0  # a genotype's shift is its plots' mean residual × k/(k+1), k plots
+MIN_DATE_PAIRS = 5
+
+
+def _ratio(x: np.ndarray, y: np.ndarray) -> Optional[float]:
+    d = float((x * x).sum())
+    return float((x * y).sum()) / d if d > 0 else None
+
+
+def fit_coefficients(pairs: pd.DataFrame, fit: str) -> Optional[dict]:
+    """The fitted calibration for one choice: an overall line (``intercept``,
+    ``slope``), plus ``per_date`` {date: [intercept, slope]} or
+    ``per_genotype`` {accession: shift} for those choices."""
+    if len(pairs) < 3:
+        return None
+    x = pairs["x"].to_numpy(float)
+    y = pairs["y"].to_numpy(float)
+    if fit == "ratio":
+        b = _ratio(x, y)
+        return None if b is None else {"intercept": 0.0, "slope": b}
+    f = _fit(x, y)
+    if f is None:
+        return None
+    out: dict = {"intercept": f[0], "slope": f[1]}
+    if fit == "per_date":
+        per = {}
+        for d, sub in pairs.groupby("date"):
+            n = len(sub)
+            g = _fit(sub["x"].to_numpy(float), sub["y"].to_numpy(float)) if n >= MIN_DATE_PAIRS else None
+            if g is None:
+                per[str(d)] = [f[0], f[1]]
+                continue
+            w = n / (n + DATE_SHRINK)
+            per[str(d)] = [w * g[0] + (1 - w) * f[0], w * g[1] + (1 - w) * f[1]]
+        out["per_date"] = per
+    elif fit == "per_genotype":
+        res = y - (f[0] + f[1] * x)
+        work = pd.DataFrame({"acc": pairs["accession"], "plot": pairs["plot"], "r": res}).dropna(subset=["acc"])
+        shifts = {}
+        for acc, sub in work.groupby("acc"):
+            # Mean of its plots' residuals, shrunk by the number of plots: one
+            # plot cannot tell a genotype's bias from the plot's own.
+            pm = sub.groupby("plot")["r"].mean()
+            k = len(pm)
+            shifts[str(acc)] = float(pm.mean() * k / (k + GENOTYPE_SHRINK))
+        out["per_genotype"] = shifts
+    return out
+
+
+def predict(coef: dict, x: float, day: Optional[str] = None, accession: Optional[str] = None) -> Optional[float]:
+    """The calibrated value of one image value. Per date: None for a date
+    without its own line (the copy covers checked dates only)."""
+    if "per_date" in coef:
+        c = coef["per_date"].get(str(day)) if day is not None else None
+        if c is None:
+            return None
+        return c[0] + c[1] * x
+    v = coef["intercept"] + coef["slope"] * x
+    if "per_genotype" in coef and accession is not None:
+        v += coef["per_genotype"].get(str(accession), 0.0)
+    return v
+
+
+def _scored(pairs: pd.DataFrame, fit: str, by: str) -> Optional[float]:
+    """R² of a choice on held-out groups: by "accession", "date" or "plot"."""
+    keys = pairs[by].astype(str)
+    groups = sorted(keys.unique())
+    if len(groups) < 2:
+        return None
+    pred = pd.Series(np.nan, index=pairs.index)
+    for g in groups:
+        test = keys == g
+        coef = fit_coefficients(pairs[~test], fit)
+        if coef is None:
+            continue
+        for i in pairs.index[test]:
+            r = pairs.loc[i]
+            pred[i] = predict(coef, float(r["x"]), str(r["date"]), r.get("accession"))
+    ok = pred.notna()
+    if ok.sum() < 3:
+        return None
+    return _r2(pred[ok].to_numpy(float), pairs.loc[ok, "y"].to_numpy(float))
+
+
+def date_table(pairs: pd.DataFrame) -> list[dict]:
+    """Each paired date: pairs, means, its own line, and a flag when the image
+    and reference disagree far more than on the other dates."""
+    rows = []
+    for d, sub in sorted(pairs.groupby("date"), key=lambda kv: kv[0]):
+        x, y = sub["x"].to_numpy(float), sub["y"].to_numpy(float)
+        f = _fit(x, y) if len(sub) >= MIN_DATE_PAIRS else None
+        rows.append({"date": str(d), "n": int(len(sub)), "mean_image": round(float(x.mean()), 2),
+                     "mean_reference": round(float(y.mean()), 2),
+                     "slope": None if f is None else round(f[1], 3),
+                     "intercept": None if f is None else round(f[0], 3)})
+    # Ratio of means against the median of the dates with enough to say.
+    usable = [r for r in rows if r["n"] >= MIN_DATE_PAIRS and r["mean_reference"] >= 3 and r["mean_image"] >= 3]
+    if len(usable) >= 3:
+        med = float(np.median([r["mean_image"] / r["mean_reference"] for r in usable]))
+        for r in usable:
+            q = (r["mean_image"] / r["mean_reference"]) / med
+            if q >= 2 or q <= 0.5:
+                r["flag"] = "disagrees"
+                r["ratio"] = round(r["mean_image"] / r["mean_reference"], 2)
+    for r in rows:
+        if "flag" not in r and r["mean_reference"] < 3 and r["mean_image"] < 3:
+            r["flag"] = "few"
+    return rows
+
+
+def genotype_share(pairs: pd.DataFrame) -> Optional[dict]:
+    """How much of what the line leaves over is shared by plots of the same
+    genotype (one-way ICC of plot-mean residuals, genotypes with 2+ plots),
+    after a line per date where a date has enough pairs."""
+    if len(pairs) < 6:
+        return None
+    coef = fit_coefficients(pairs, "per_date") or fit_coefficients(pairs, "one_line")
+    if coef is None:
+        return None
+    res = [float(r["y"]) - (predict(coef, float(r["x"]), str(r["date"])) or 0.0) for _, r in pairs.iterrows()]
+    work = pd.DataFrame({"acc": pairs["accession"].astype(object), "plot": pairs["plot"], "r": res}).dropna(subset=["acc"])
+    pm = work.groupby(["acc", "plot"])["r"].mean().reset_index()
+    groups = [g["r"].to_numpy(float) for _, g in pm.groupby("acc") if len(g) >= 2]
+    n_geno = int(pm["acc"].nunique())
+    if len(groups) < 3:
+        return {"share": None, "genotypes_repeated": len(groups), "genotypes": n_geno}
+    n0 = float(np.mean([len(g) for g in groups]))
+    grand = float(np.mean(np.concatenate(groups)))
+    msb = sum(len(g) * (g.mean() - grand) ** 2 for g in groups) / (len(groups) - 1)
+    msw = sum(((g - g.mean()) ** 2).sum() for g in groups) / (sum(len(g) for g in groups) - len(groups))
+    den = msb + (n0 - 1) * msw
+    share = max(0.0, (msb - msw) / den) if den > 0 else 0.0
+    return {"share": round(float(share), 3), "genotypes_repeated": len(groups), "genotypes": n_geno}
+
+
+def fit_choices(pairs: pd.DataFrame, kind: Optional[str]) -> dict:
+    """The four fits with their held-out scores, which are allowed, and the
+    recommended one. ``kind``: "annotated" (objects marked in the images) or
+    "field" (measured in the field); None = not said (treated as field)."""
+    dates = date_table(pairs)
+    share = genotype_share(pairs)
+    many_dates = sum(1 for r in dates if r["n"] >= MIN_DATE_PAIRS) >= 2
+    slopes = [r["slope"] for r in dates if r["slope"] is not None]
+    disagree = many_dates and (any(r.get("flag") == "disagrees" for r in dates)
+                               or (len(slopes) >= 2 and max(slopes) > 2 * max(min(slopes), 1e-9)))
+    repeated = (share or {}).get("genotypes_repeated", 0)
+    fits = []
+    for key in FIT_KEYS:
+        f: dict = {"key": key, "allowed": True, "reason": None}
+        if key == "per_date" and not many_dates:
+            f.update(allowed=False, reason=f"Needs {MIN_DATE_PAIRS}+ pairs on at least two dates.")
+        if key == "per_genotype":
+            if kind == "annotated":
+                f.update(allowed=False, reason="Objects annotated in images show only what is visible, so they "
+                                               "cannot show a genotype's hidden share; this needs a field measurement.")
+            elif repeated < 3:
+                f.update(allowed=False, reason="Needs 2+ measured plots for at least three genotypes.")
+        f["scores"] = {
+            "new_genotypes": _scored(pairs, key, "accession") if key != "per_genotype" else None,
+            "new_dates": _scored(pairs, key, "date") if key in ("one_line", "ratio") else None,
+            "other_plots": _scored(pairs, key, "plot"),
+        }
+        coef = fit_coefficients(pairs, key)
+        if coef is not None:
+            f["intercept"], f["slope"] = round(coef["intercept"], 6), round(coef["slope"], 6)
+            if "per_date" in coef:
+                f["per_date"] = {d: [round(a, 6), round(b, 6)] for d, (a, b) in coef["per_date"].items()}
+            if "per_genotype" in coef:
+                f["n_shifted"] = len(coef["per_genotype"])
+        fits.append(f)
+
+    def score(f: dict) -> float:
+        v = f["scores"]["new_genotypes"]
+        return -1e9 if v is None else v
+    # Units-only fits first; a per-date line only when the dates disagree and it
+    # predicts clearly better; never a per-genotype shift on its own (it
+    # changes rankings: the person chooses it).
+    by = {f["key"]: f for f in fits}
+    rec = "one_line"
+    if by["ratio"]["allowed"] and score(by["ratio"]) >= score(by["one_line"]) + 0.02:
+        rec = "ratio"
+    if by["per_date"]["allowed"] and disagree and score(by["per_date"]) >= score(by[rec]) + 0.03:
+        rec = "per_date"
+    return {"fits": fits, "recommended": rec, "dates_disagree": bool(disagree),
+            "date_table": dates, "genotype_share": share, "reference_kind": kind}
+
+
 # Record sources written by the pipelines that measure from images (record_info.source).
 IMAGE_SOURCES = ("LOCATE_PLANTS", "EXTRACT_TRAITS", "PLOT_FRAMES", "CANOPY_AIR", "AGENT", "INFERENCE")
 CALIBRATED_SOURCE = "CALIBRATED"
