@@ -12,8 +12,11 @@ similarity fit gives heading and cross-track placement; along the row, the
 mosaic is placed piecewise-linearly between tie points, which follows uneven
 stretch inside the plot. Across the row the fitted scale is used, i.e. the
 mosaic is assumed locally isotropic (true of the matched frames on the
-example run). The mosaic is resampled to a north-up UTM GeoTIFF. No camera
-height or footprint is assumed.
+example run). A track corrected onto a stretched drone map (Plot Marking,
+"Mark from drone") breaks that: its length is the map's, not the ground's, so
+the width is then scaled from the rover's own positions, which the corrected
+file keeps as lat_raw / lon_raw. The mosaic is resampled to a north-up UTM
+GeoTIFF. No camera height or footprint is assumed.
 
 The ties also show how much of the mosaic the frames account for
 (frame_cover): stretches of the mosaic no frame matches are usually where
@@ -109,11 +112,12 @@ def frame_cover(ties, mosaic_width: float) -> float:
 class TieTransform:
     """Mosaic pixel (u, v) -> world (x, y) through tie points."""
 
-    def __init__(self, ties):
+    def __init__(self, ties, across: float = 1.0):
+        """across: scale across the row over the fitted scale (1 = isotropic)."""
         t = np.asarray([r[:4] for r in ties], float)
         self.mirrored = 2 * sum(r[4] for r in ties) >= len(ties)
         # A frame is an ordinary overhead view (image -> map flips y); a mirrored mosaic is not.
-        self.sv = 1.0 if self.mirrored else -1.0
+        self.sv = (1.0 if self.mirrored else -1.0) * across
         p = np.column_stack([t[:, 0], self.sv * t[:, 1]])
         q = t[:, 2:4]
         mp, mq = p.mean(0), q.mean(0)
@@ -147,7 +151,7 @@ class TieTransform:
 
     def to_pixel(self, x, y):
         k, v = self.R.T @ (np.stack([x, y]) - self.t[:, None]) / self.s
-        return self.along_inverse(k), self.sv * v
+        return self.along_inverse(k), v / self.sv
 
 
 def monotonic_ties(ties):
@@ -189,6 +193,12 @@ def holdout_error_m(ties) -> Optional[float]:
     return float(np.sqrt(np.mean(np.square(e))))
 
 
+def across_scale(ties, own_ties) -> float:
+    """The mosaic's true scale over its scale on the track it is placed with: the same ties at
+    the rover's own positions, over the ties as placed."""
+    return TieTransform(own_ties).s / TieTransform(ties).s
+
+
 def write_geotiff(mosaic_png: Path, tf: TieTransform, out_tif: Path, epsg: int,
                   res_m: Optional[float] = None):
     """Resample the mosaic to a GeoTIFF whose pixel grid follows the row (a rotated raster, like
@@ -208,7 +218,7 @@ def write_geotiff(mosaic_png: Path, tf: TieTransform, out_tif: Path, epsg: int,
     W, H = int(math.ceil((k1 - k0) / r)), int(math.ceil((q1 - q0) / r))
     # output pixel (col, row) -> fitted frame (k0 + col * r, q1 - row * r) -> world via s R + t
     u = tf.along_inverse(k0 + (np.arange(W) + 0.5) * r).astype(np.float32)
-    v = (tf.sv * (q1 - (np.arange(H) + 0.5) * r)).astype(np.float32)
+    v = ((q1 - (np.arange(H) + 0.5) * r) / tf.sv).astype(np.float32)
     out = cv2.remap(img, np.broadcast_to(u[None, :], (H, W)), np.broadcast_to(v[:, None], (H, W)),
                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     a = res * tf.R @ np.diag([1.0, -1.0])
@@ -221,24 +231,29 @@ def write_geotiff(mosaic_png: Path, tf: TieTransform, out_tif: Path, epsg: int,
 
 
 def pin_plot(mosaic_png: Path, frames: Sequence[tuple[Path, float, float]], out_tif: Path,
-             *, every: int = 2, min_ties: int = 3) -> Optional[dict]:
-    """frames: (image path, lat, lon) in capture order. Writes out_tif and returns
-    {"georef": "frame_ties", "tie_frames", "mirrored", "holdout_rms_cm", "frame_cover"},
-    or None when fewer than min_ties frames match (the caller then uses georef)."""
+             *, own: Optional[Sequence[tuple[float, float]]] = None,
+             every: int = 2, min_ties: int = 3) -> Optional[dict]:
+    """frames: (image path, lat, lon) in capture order. own: each frame's (lat, lon) as the
+    rover recorded it, when frames carry a corrected track; sets the plot's width. Writes
+    out_tif and returns {"georef": "frame_ties", "tie_frames", "mirrored", "holdout_rms_cm",
+    "frame_cover", "across_scale"}, or None when fewer than min_ties frames match (the caller
+    then uses georef)."""
     from pyproj import Transformer
 
     from .georef import pick_utm_epsg
 
-    if len(frames) < 2:
+    # A frame without a GPS fix can't be a tie. The others stay the same: every 2nd one and both ends.
+    fix = [i for i, f in enumerate(frames) if np.isfinite(f[1:]).all()]
+    if len(fix) < 2:
         return None
-    lat0 = float(np.mean([f[1] for f in frames]))
-    lon0 = float(np.mean([f[2] for f in frames]))
+    sub = sorted({*range(0, len(frames), every), fix[0], fix[-1]} & set(fix))
+    if own is not None and not np.isfinite([own[i] for i in sub]).all():
+        own = None
+    lat0 = float(np.mean([frames[i][1] for i in fix]))
+    lon0 = float(np.mean([frames[i][2] for i in fix]))
     epsg = pick_utm_epsg(lon0, lat0)
     tr = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-    sub = list(frames[::every])
-    if sub[-1] is not frames[-1]:
-        sub.append(frames[-1])
-    pts = [(p, *tr.transform(lon, lat)) for p, lat, lon in sub]
+    pts = [(frames[i][0], *tr.transform(frames[i][2], frames[i][1])) for i in sub]
     found = find_ties(Path(mosaic_png), pts)
     ties = monotonic_ties(found)
     if len(ties) < len(found):
@@ -247,7 +262,11 @@ def pin_plot(mosaic_png: Path, frames: Sequence[tuple[Path, float, float]], out_
     if len(ties) < min_ties:
         logger.info("%s: %d tie frames, using the GPS-line georeference", Path(out_tif).stem, len(ties))
         return None
-    tf = TieTransform(ties)
+    across = 1.0
+    if own is not None:
+        at = {pt[1:]: tr.transform(own[i][1], own[i][0]) for i, pt in zip(sub, pts)}
+        across = across_scale(ties, [(*t[:2], *at[t[2:4]], *t[4:]) for t in ties])
+    tf = TieTransform(ties, across)
     w, _ = write_geotiff(Path(mosaic_png), tf, Path(out_tif), epsg)
     err = holdout_error_m(ties)
     cover = frame_cover(ties, w)
@@ -255,4 +274,5 @@ def pin_plot(mosaic_png: Path, frames: Sequence[tuple[Path, float, float]], out_
         logger.warning("%s: frames account for only %.0f%% of the mosaic's length; the rest is likely "
                        "smeared or stretched by the stitch", Path(out_tif).stem, 100 * cover)
     return {"georef": "frame_ties", "tie_frames": len(ties), "mirrored": tf.mirrored,
-            "holdout_rms_cm": None if err is None else round(err * 100, 1), "frame_cover": round(cover, 2)}
+            "holdout_rms_cm": None if err is None else round(err * 100, 1), "frame_cover": round(cover, 2),
+            "across_scale": round(across, 3)}

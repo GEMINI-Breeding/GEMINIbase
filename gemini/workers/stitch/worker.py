@@ -338,11 +338,15 @@ class StitchWorker(BaseWorker):
                         # Tie the mosaic to its own frames' GPS (pin.py); the
                         # GPS-line georeference below stays as the fallback.
                         first = rows.assign(_f=names.loc[rows.index]).drop_duplicates("_f")
+                        first = first.loc[[bool(f) and (img_dir / f).exists() for f in first["_f"]]]
                         ties = [(img_dir / f, float(la), float(lo))
-                                for f, la, lo in zip(first["_f"], first["lat"], first["lon"])
-                                if f and (img_dir / f).exists()]
+                                for f, la, lo in zip(first["_f"], first["lat"], first["lon"])]
+                        # A track corrected in Plot Marking keeps the rover's own GPS.
+                        own = None
+                        if {"lat_raw", "lon_raw"} <= set(first.columns):
+                            own = list(zip(*(pd.to_numeric(first[c], errors="coerce") for c in ("lat_raw", "lon_raw"))))
                         try:
-                            pinned = pin.pin_plot(found[0], ties, tif)
+                            pinned = pin.pin_plot(found[0], ties, tif, own=own)
                         except Exception as exc:  # never lose a plot over this step
                             logger.warning("Plot %s: frame-tie georeference failed: %s", pid, exc)
                     if pinned:
