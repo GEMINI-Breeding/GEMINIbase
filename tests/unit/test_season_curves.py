@@ -457,3 +457,17 @@ def test_check_plots_shows_the_genotype_and_flags_bare_plot_images(monkeypatch):
     assert out["plots"][0]["image_path"].startswith("gemini/Processed/") and len(out["plots"][0]["predictions"]) == 1
     assert out["bare"] == {"sampled": 4, "mostly_bare": ["2"], "check_plots_left_out": 0}
     assert ctl._model_label("panicle count (Sorghum panicle detection)") == "Sorghum panicle detection"
+
+
+def test_auto_width_is_half_the_usual_flight_gap():
+    from datetime import date, timedelta
+
+    from gemini.rest_api.controllers.season_curve import auto_width
+
+    weekly = [date(2026, 7, 6) + timedelta(days=7 * k) for k in range(8)]
+    assert auto_width(weekly) == 3.5
+    # a missing flight and a back-to-back pair do not move the usual gap much
+    uneven = weekly[:2] + weekly[3:] + [weekly[-1] + timedelta(days=1)]
+    assert auto_width(uneven) == 3.5
+    assert auto_width([date(2026, 7, 6), date(2026, 7, 7)]) == 1.0
+    assert auto_width([date(2026, 7, 6)]) == 3.5

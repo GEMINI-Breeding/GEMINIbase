@@ -53,7 +53,9 @@ class SeasonCurveRequest(RESTAPIBase):
     # Flights to leave out (ISO dates), e.g. dates whose plot images missed the canopy.
     exclude_dates: Optional[List[date]] = None
     smoother: str = "none"
-    width: float = 7.0                     # Gaussian kernel, days
+    # Gaussian kernel, days; None: half the usual gap between flights (weekly flights: 3.5 days),
+    # so neighbouring flights barely blur each other and a one-flight peak keeps its height.
+    width: Optional[float] = Field(None, gt=0)
     span: float = 0.5                      # LOESS
     curve: Optional[str] = None
     onset_share: float = Field(0.5, gt=0, lt=1)
@@ -93,7 +95,7 @@ class SeasonCompareRequest(RESTAPIBase):
     years: List[CompareYear] = Field(..., min_length=2, max_length=6)
     x_axis: str = "days"
     smoother: str = "none"
-    width: float = 7.0
+    width: Optional[float] = Field(None, gt=0)   # None: half the usual gap between flights
     span: float = 0.5
     curve: Optional[str] = None
     onset_share: float = Field(0.5, gt=0, lt=1)
@@ -306,6 +308,13 @@ def _attach_reference(req: SeasonCurveRequest, plots: list, origins: dict) -> di
             "against": against}
 
 
+def auto_width(dates) -> float:
+    """Half the usual (median) gap between flights, in days; at least 1 day."""
+    ds = sorted(set(dates))
+    gaps = [(b - a).days for a, b in zip(ds, ds[1:]) if (b - a).days > 0]
+    return max(1.0, float(np.median(gaps)) / 2) if gaps else 3.5
+
+
 def fit_scope(req: SeasonCurveRequest) -> dict:
     if req.curve and req.curve not in sc.CURVES:
         raise ValueError(f"no curve called {req.curve}")
@@ -331,14 +340,16 @@ def fit_scope(req: SeasonCurveRequest) -> dict:
         planting = req.planting_date or planting_date_for(exp, season, site, crop or None)
         dates = sorted(env["collection_date"].unique())
         start = planting or dates[0]
-        env_kw = kw
+        # Smoothing width in days: as asked, else half the usual gap between this planting's flights.
+        width_days = req.width if req.width else auto_width(dates)
+        env_kw = {**kw, "width": width_days}
         filled = 0
         if gdd is not None:
             x = {d: sc.gdd_at(d, start, gdd)[0] for d in dates}
             filled = sc.gdd_at(dates[-1], start, gdd)[1]
             per_day = x[dates[-1]] / max((dates[-1] - start).days, 1)
             # The smoothing width is set in days: the same span of the season in degree days.
-            env_kw = {**kw, "width": req.width * per_day}
+            env_kw = {**kw, "width": width_days * per_day}
             origin_of[(exp, season, site, crop)] = (lambda d, s0=start: sc.gdd_at(d, s0, gdd)[0])
         else:
             x = dict(zip(dates, sc.day_numbers(dates, planting)))
@@ -347,6 +358,7 @@ def fit_scope(req: SeasonCurveRequest) -> dict:
                         "planting_date": planting.isoformat() if planting else None,
                         "x_axis": "gdd" if gdd is not None else ("dap" if planting else "first_flight"),
                         "gdd_days_filled": filled if gdd is not None else None,
+                        "width_days": round(float(width_days), 2), "width_auto": not req.width,
                         "first_date": dates[0].isoformat(),
                         "last_date": dates[-1].isoformat(), "dates": [d.isoformat() for d in dates],
                         "x": [float(x[d]) for d in dates]})
@@ -378,7 +390,8 @@ def fit_scope(req: SeasonCurveRequest) -> dict:
     r2 = [p["quality"].get("r2") for p in ok if p["quality"].get("r2") is not None]
     flagged = [p["plot"] for p in plots if not p["ok"] or p.get("message")]
     return {"trait_name": req.trait_name, "curve": sc.CURVES[req.curve].describe() if req.curve else None,
-            "smoother": req.smoother, "width": req.width, "span": req.span, "onset_share": req.onset_share,
+            "smoother": req.smoother, "width": req.width, "width_auto": not req.width,
+            "span": req.span, "onset_share": req.onset_share,
             "environments": origins, "plots": plots, "genotypes": genotypes, "reference": reference,
             "summary": {"plots": len(plots), "fitted": len(ok), "flagged": len(flagged),
                         "median_r2": float(np.median(r2)) if r2 else None,
@@ -410,7 +423,9 @@ def save_fits(req: SeasonCurveRequest, result: dict) -> dict:
     at = datetime.now().isoformat(timespec="seconds")
     x_axis = ("gdd" if req.x_axis == "gdd"
               else "dap" if all(e["planting_date"] for e in result["environments"]) else "first_flight")
-    made = {"source": req.trait_name, "curve": req.curve, "smoother": req.smoother, "width": req.width,
+    made = {"source": req.trait_name, "curve": req.curve, "smoother": req.smoother,
+            "width": req.width if req.width else {f"{e['experiment']}/{e['season']}/{e['site']}/{e.get('population') or '-'}":
+                                                  e.get("width_days") for e in result["environments"]},
             "span": req.span, "onset_share": req.onset_share, "x_axis": x_axis, "at": at,
             **({"gdd": {"base": req.gdd_base, "cap": req.gdd_cap, "station": req.weather_station}}
                if x_axis == "gdd" else {}),
