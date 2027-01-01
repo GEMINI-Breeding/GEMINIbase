@@ -496,6 +496,14 @@ def _fetch_long(req: MultivariateRequest) -> tuple[pd.DataFrame, int]:
                 row["accession_name"] = by_plot[row["plot_id"]]
 
     df = pd.DataFrame(rows)
+    if not df.empty:
+        # Plot-dates the user left out (e.g. a plot cut back on that date) are not analysed.
+        try:
+            from gemini.rest_api.controllers.plot_flags import drop_left_out
+
+            df = drop_left_out(df)
+        except Exception as e:
+            logger.warning(f"left-out plots could not be applied: {e}")
     if req.split_platforms and not wants_part and not df.empty:
         df, req.trait_names = split_platforms(df, list(req.trait_names))
     elif asked and not df.empty:

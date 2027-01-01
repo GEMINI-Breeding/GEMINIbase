@@ -33,6 +33,13 @@ from sqlalchemy import text
 
 from gemini.db.core.base import db_engine
 from gemini.rest_api.controllers import season_curves as sc
+from gemini.rest_api.controllers.plot_flags import (
+    ChangedPlotsRequest,
+    PlotFlagRequest,
+    block_check,
+    changed_plots,
+    set_flag,
+)
 from gemini.rest_api.models import RESTAPIBase, RESTAPIError
 
 logger = logging.getLogger(__name__)
@@ -859,6 +866,30 @@ class SeasonCurveController(Controller):
         except Exception as e:
             logger.exception("season curve fit failed")
             return Response(content=RESTAPIError(error="fit_failed", error_description=str(e)), status_code=500)
+
+    @post(path="/changed_plots", sync_to_thread=True)
+    def changed_plots_route(self, data: ChangedPlotsRequest) -> Response:
+        try:
+            return Response(content=_plain(changed_plots(data)), status_code=200)
+        except Exception as e:
+            logger.exception("changed plots failed")
+            return Response(content=RESTAPIError(error="changed_plots_failed", error_description=str(e)), status_code=500)
+
+    @post(path="/block_check", sync_to_thread=True)
+    def block_check_route(self, data: ChangedPlotsRequest) -> Response:
+        try:
+            return Response(content=_plain(block_check(data)), status_code=200)
+        except Exception as e:
+            logger.exception("block check failed")
+            return Response(content=RESTAPIError(error="block_check_failed", error_description=str(e)), status_code=500)
+
+    @post(path="/plot_flags", sync_to_thread=True)
+    def plot_flag_route(self, data: PlotFlagRequest) -> Response:
+        try:
+            return Response(content=_plain(set_flag(data)), status_code=200)
+        except Exception as e:
+            logger.exception("plot flag failed")
+            return Response(content=RESTAPIError(error="plot_flag_failed", error_description=str(e)), status_code=500)
 
     @post(path="/check_plots", sync_to_thread=True)
     def check_plots_route(self, data: CheckPlotsRequest) -> Response:
